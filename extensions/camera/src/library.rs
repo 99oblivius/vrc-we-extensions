@@ -10,7 +10,7 @@ use crate::motion::{
 };
 use crate::widgets::UNREADABLE;
 use crate::{
-    pose_list, pose_value, steps_of, steps_value, Camera, LIBRARY_KEY, NAME_MAX, POSITIONS, TRACKS,
+    pose_map, pose_value, steps_of, steps_value, Camera, LIBRARY_KEY, NAME_MAX, POSITIONS, TRACKS,
 };
 
 /// A name as typed, trimmed and without control characters, at most
@@ -360,7 +360,7 @@ impl Camera {
                 .positions
                 .iter()
                 .find(|p| p.key == key)
-                .map_or(Value::None, |p| pose_list(&p.pose)),
+                .map_or(Value::None, |p| pose_map(&p.pose)),
             _ => Value::None,
         }
     }

@@ -81,6 +81,8 @@ pub enum CheckError {
     TooLong { name: String, max: usize },
     #[error("\"{name}\" takes at most {max} items")]
     TooMany { name: String, max: usize },
+    #[error("\"{name}\" takes no key \"{key}\"")]
+    Key { name: String, key: String },
     #[error("\"{name}\" takes {expected} items, not {got}")]
     Length {
         name: String,

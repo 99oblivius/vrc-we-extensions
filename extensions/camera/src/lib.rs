@@ -32,7 +32,7 @@ mod widgets;
 use library::{Position, Track};
 use motion::{
     continuing, euler, pose_of, position, rotation, step_of, Fly, Follow, Optics, Play, Resume,
-    Step, MOVE_SPEED, SMOOTH, SMOOTH_SECONDS, TURN_SPEED, WIRE,
+    Step, MOVE_SPEED, SMOOTH, SMOOTH_SECONDS, STEP_KEYS, TURN_SPEED, WIRE,
 };
 use view::{Tab, EDITOR};
 
@@ -424,6 +424,35 @@ fn arg_bool(arg: &OscArg) -> Option<bool> {
     }
 }
 
+/// The numbers of a map at `keys`, a missing key 0, or those of a list in
+/// order, as an earlier version sent them.
+fn numbers_of(value: &Value, keys: &[&str]) -> Option<Vec<f32>> {
+    match value {
+        Value::Map(entries) => Some(
+            keys.iter()
+                .map(|k| {
+                    entries
+                        .iter()
+                        .find(|(key, _)| key == k)
+                        .map_or(0.0, |(_, v)| number(v))
+                })
+                .collect(),
+        ),
+        Value::List(v) => Some(v.iter().map(number).collect()),
+        _ => None,
+    }
+}
+
+/// `numbers` as a map with `keys`.
+fn map_of(keys: &[&str], numbers: &[f32]) -> Value {
+    Value::Map(
+        keys.iter()
+            .zip(numbers)
+            .map(|(k, n)| ((*k).to_owned(), Value::Number(f64::from(*n))))
+            .collect(),
+    )
+}
+
 /// Reads a path passed by a script, which the client has checked against its
 /// shape.
 pub(crate) fn steps_of(value: &Value) -> Vec<Step> {
@@ -432,36 +461,26 @@ pub(crate) fn steps_of(value: &Value) -> Vec<Step> {
     };
     items
         .iter()
-        .filter_map(|item| match item {
-            Value::List(v) => step_of(&v.iter().map(number).collect::<Vec<_>>()),
-            _ => None,
-        })
+        .filter_map(|item| step_of(&numbers_of(item, &STEP_KEYS)?))
         .collect()
 }
 
 /// Reads a pose passed by a script or an action.
 pub(crate) fn pose_value(value: &Value) -> Option<[f32; 6]> {
-    let Value::List(v) = value else { return None };
-    <[f32; 6]>::try_from(v.iter().map(number).collect::<Vec<_>>()).ok()
+    <[f32; 6]>::try_from(numbers_of(value, &POSE_FIELDS)?).ok()
 }
 
-pub(crate) fn pose_list(pose: &[f32; 6]) -> Value {
-    Value::List(pose.iter().map(|n| Value::Number(f64::from(*n))).collect())
+/// A pose as a map keyed by [`POSE_FIELDS`].
+pub(crate) fn pose_map(pose: &[f32; 6]) -> Value {
+    map_of(&POSE_FIELDS, pose)
 }
 
-/// `steps` as a value: the first [`WIRE`] numbers of each.
+/// `steps` as a value: a map of the first [`WIRE`] numbers of each.
 pub(crate) fn steps_value(steps: &[Step]) -> Value {
     Value::List(
         steps
             .iter()
-            .map(|s| {
-                Value::List(
-                    s[..WIRE]
-                        .iter()
-                        .map(|n| Value::Number(f64::from(*n)))
-                        .collect(),
-                )
-            })
+            .map(|s| map_of(&STEP_KEYS, &s[..WIRE]))
             .collect(),
     )
 }
@@ -505,19 +524,27 @@ pub(crate) fn wex_number(v: f32) -> String {
     s
 }
 
-/// Steps as the Wex list that `fly_path` takes, one step per line.
+/// Steps as the Wex list that `fly_path` takes, one step per line, each a map
+/// without the keys that are 0.
 pub(crate) fn wex(steps: &[Step]) -> String {
     let mut s = String::with_capacity(steps.len() * 64 + 4);
     s.push('[');
     for (i, step) in steps.iter().enumerate() {
-        s.push_str(if i == 0 { "\n    [" } else { ",\n    [" });
-        for (k, v) in step[..WIRE].iter().enumerate() {
-            if k > 0 {
+        s.push_str(if i == 0 { "\n    {" } else { ",\n    {" });
+        let mut first = true;
+        for (key, v) in STEP_KEYS.iter().zip(&step[..WIRE]) {
+            if *v == 0.0 {
+                continue;
+            }
+            if !first {
                 s.push_str(", ");
             }
+            first = false;
+            s.push_str(key);
+            s.push_str(": ");
             push_number(&mut s, *v);
         }
-        s.push(']');
+        s.push('}');
     }
     s.push_str("\n]");
     s
@@ -1079,7 +1106,7 @@ impl Camera {
             }
             "position" => {
                 if let Some(p) = self.positions.iter().find(|p| p.name == name) {
-                    reply = pose_list(&p.pose);
+                    reply = pose_map(&p.pose);
                 }
             }
             "fly_path" => {

@@ -313,10 +313,7 @@ fn the_editor_searches_chooses_and_edits_a_tracks_keys() {
     assert_eq!(key_times(&cam.tracks[0].steps), [0.0, 1.5]);
     let copy = format!("copy {}", wex(&cam.tracks[0].steps));
     assert!(shown(&cam, true).contains(&copy));
-    assert_eq!(
-        wex(&[FORWARD]),
-        "[\n    [0, 0, 1, 0, 0, 0, 0.2, 0, 0, 0, 0]\n]"
-    );
+    assert_eq!(wex(&[FORWARD]), "[\n    {forward: 1, seconds: 0.2}\n]");
     // A track with no start starts where the camera stood when the editor
     // showed it, and stays there as the camera moves.
     assert_eq!(cam.tracks[0].start, Some([0.0; 6]));

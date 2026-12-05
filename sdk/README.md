@@ -49,8 +49,8 @@ Every count and size has a constant in this crate, and the client enforces it:
 
 | Constant | Value | Bounds |
 |---|---|---|
-| `BOUNDARY_VERSION` | 8 | the boundary this SDK speaks |
-| `TEXT_MAX` / `LIST_MAX` / `VALUES_MAX` | 4 KiB / 1024 / 16384 | a value, a list, one call's values |
+| `BOUNDARY_VERSION` | 9 | the boundary this SDK speaks |
+| `TEXT_MAX` / `LIST_MAX` / `VALUES_MAX` | 4 KiB / 1024 / 16384 | a value or a map's key, a list or a map, one call's values |
 | `FIELDS_MAX` / `METHODS_MAX` / `SIGNALS_MAX` / `PARAMS_MAX` | 256 / 256 / 64 / 16 | a namespace |
 | `SUMMARY_MAX` | 50 characters | a field's or a method's summary |
 | `ICONS_MAX` / `ICON_MAX` | 64 / 8 KiB | packaged SVGs |

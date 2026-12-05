@@ -86,21 +86,25 @@ on @CAMERA.play_ended {
 `add_key()` adds the camera's place to the track selected in the advanced
 camera.
 
-A position is a list of six numbers: x, y, z, pitch, yaw and roll. A
-track is a list of steps, each a list of eleven numbers: the move right,
-up and forward from the step before, the change of pitch, yaw and roll,
-the seconds it takes (0 jumps), then its curve: the handle lengths where
-it leaves and where it arrives (0 straight, 1 smooth), and the ramps at
-both: -100 stops there, 0 is an even pace, 100 the fastest. The ramps never
-change how long a step takes. The speed changes gradually from one step to
-the next.
+A position is a map of `x`, `y`, `z`, `pitch`, `yaw` and `roll`, as the
+camera's own fields. A track is a list of steps, each a map: `right`, `up`
+and `forward`, the move from the step before; `pitch`, `yaw` and `roll`,
+the change of each; `seconds`, the time it takes (0 jumps); then its curve:
+`handle_leave` and `handle_arrive`, the handle lengths where it leaves and
+where it arrives (0 straight, 1 smooth), and `ramp_leave` and
+`ramp_arrive`, the ramps at both: -100 stops there, 0 is an even pace, 100
+the fastest. A key left out is 0. The ramps never change how long a step
+takes. The speed changes gradually from one step to the next.
 
 ```
 set square to [
-    [1, 0, 0, 0, 90, 0, 1, 0, 0, 0, 0],
-    [1, 0, 0, 0, 90, 0, 1, 0, 0, 0, 0]
+    {right: 1, yaw: 90, seconds: 1},
+    {right: 1, yaw: 90, seconds: 1}
 ]
 run @CAMERA.fly_path(square)
+set stage to @CAMERA.position("Stage")
+set stage.y to stage.y + 1
+run @CAMERA.fly_to(stage, 3)
 ```
 
 ## Contacts

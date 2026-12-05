@@ -151,6 +151,8 @@ pub struct Game {
     /// The world's id, `wrld_…`, when in one.
     pub world: Option<String>,
     pub kind: Option<GameKind>,
+    /// The group of a group instance, `grp_…`.
+    pub group: Option<String>,
     /// The worn avatar's id, `avtr_…`.
     pub avatar: Option<String>,
     /// The armed profile's id.
@@ -170,5 +172,10 @@ pub enum GameKind {
     Friends,
     InvitePlus,
     Invite,
+    /// A group instance open to the group's members.
     Group,
+    /// A group instance its members' friends may join. From boundary 9.
+    GroupPlus,
+    /// A group instance open to anyone. From boundary 9.
+    GroupPublic,
 }

@@ -52,7 +52,7 @@ pub trait Extension {
 /// earlier would not read bumps it. So does a manifest field: an older client
 /// would store the manifest without it, then refuse its own record once
 /// updated, since a load compares the two.
-pub const BOUNDARY_VERSION: u32 = 8;
+pub const BOUNDARY_VERSION: u32 = 9;
 
 /// The oldest boundary version the client loads. It rises only to drop
 /// support.
@@ -457,12 +457,24 @@ mod tests {
             manifest(n).validate(),
             Err(ManifestError::BadShape(_))
         ));
-        let mut n = ns();
-        n.methods[0].params[0].shape = Shape::Tuple(Vec::new());
-        assert!(matches!(
-            manifest(n).validate(),
-            Err(ManifestError::BadShape(_))
-        ));
+        let text = || Shape::Text { max: 1 };
+        for bad in [
+            Shape::Tuple(Vec::new()),
+            Shape::Record(Vec::new()),
+            Shape::Record(vec![("a".into(), text()), ("a".into(), text())]),
+            Shape::Record(vec![("a".into(), Shape::None)]),
+            Shape::Map {
+                value: Box::new(Shape::None),
+                max: 1,
+            },
+        ] {
+            let mut n = ns();
+            n.methods[0].params[0].shape = bad;
+            assert!(matches!(
+                manifest(n).validate(),
+                Err(ManifestError::BadShape(_))
+            ));
+        }
         let mut n = ns();
         n.fields[0].shape = Shape::None;
         assert!(matches!(
@@ -501,6 +513,19 @@ mod tests {
             max: LIST_MAX,
         };
         assert!(matches!(declare(wide), Err(ManifestError::BadShape(_))));
+        let map = |value: Shape, max: usize| Shape::Map {
+            value: Box::new(value),
+            max,
+        };
+        assert_eq!(declare(map(Shape::Bool, LIST_MAX)), Ok(()));
+        assert!(matches!(
+            declare(map(Shape::Bool, LIST_MAX + 1)),
+            Err(ManifestError::BadShape(_))
+        ));
+        assert!(
+            matches!(declare(map(path(2), 2)), Err(ManifestError::BadShape(_))),
+            "a map counts as a level of nesting"
+        );
         let nines = Shape::List {
             item: Box::new(Shape::Tuple(vec![Shape::Bool; 9])),
             max: LIST_MAX,
@@ -567,6 +592,69 @@ mod tests {
                 max: 3
             })
         );
+    }
+
+    /// A map is checked key by key: any key of its value's shape, or only
+    /// a record's keys, each of its own shape; an entry holding none is left
+    /// out.
+    #[test]
+    fn a_map_is_checked_by_its_keys_and_values() {
+        let counts = Shape::Map {
+            value: Box::new(Shape::Number(Some(Range::new(0.0, 10.0)))),
+            max: 2,
+        };
+        let entry = |k: &str, v: Value| (k.to_owned(), v);
+        assert_eq!(
+            counts.check(
+                "c",
+                Value::Map(vec![
+                    entry("a", Value::Number(50.0)),
+                    entry("b", Value::None)
+                ])
+            ),
+            Ok(Value::Map(vec![entry("a", Value::Number(10.0))]))
+        );
+        assert_eq!(
+            counts.check("c", Value::Map(vec![entry("a", Value::Number(1.0)); 3])),
+            Err(CheckError::TooMany {
+                name: "c".into(),
+                max: 2
+            })
+        );
+        assert_eq!(
+            counts.check(
+                "c",
+                Value::Map(vec![entry(&"k".repeat(TEXT_MAX + 1), Value::Number(1.0))])
+            ),
+            Err(CheckError::TooLong {
+                name: "c".into(),
+                max: TEXT_MAX
+            })
+        );
+        assert!(matches!(
+            counts.check("c", Value::List(Vec::new())),
+            Err(CheckError::Type { .. })
+        ));
+        let chatter = Shape::Record(vec![
+            ("name".into(), Shape::Text { max: 25 }),
+            ("badges".into(), path(1)),
+        ]);
+        let named = Value::Map(vec![entry("name", Value::Text("amy".into()))]);
+        assert_eq!(chatter.check("who", named.clone()), Ok(named));
+        assert_eq!(
+            chatter.check(
+                "who",
+                Value::Map(vec![entry("color", Value::Text("red".into()))])
+            ),
+            Err(CheckError::Key {
+                name: "who".into(),
+                key: "color".into()
+            })
+        );
+        assert!(matches!(
+            chatter.check("who", Value::Map(vec![entry("name", Value::Number(1.0))])),
+            Err(CheckError::Type { .. })
+        ));
     }
 
     #[test]
@@ -1033,6 +1121,15 @@ mod tests {
         assert!(!Value::List(vec![Value::Number(1.0)]).holds_text());
         assert!(Shape::Tuple(vec![Shape::Bool, Shape::Text { max: 1 }]).holds_text());
         assert!(!path(4).holds_text());
+        // A map's keys are text; a record's are the manifest's own.
+        assert!(Value::Map(vec![("k".into(), Value::Number(1.0))]).holds_text());
+        assert!(!Value::Map(Vec::new()).holds_text());
+        assert!(Shape::Map {
+            value: Box::new(Shape::Bool),
+            max: 1
+        }
+        .holds_text());
+        assert!(!Shape::Record(vec![("k".into(), Shape::Bool)]).holds_text());
     }
 
     #[test]

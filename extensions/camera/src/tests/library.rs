@@ -179,7 +179,7 @@ fn an_item_resolves_to_its_data_by_key() {
     );
     assert_eq!(
         resolve(&mut cam, 2, POSITIONS, "pos_1"),
-        Some(pose_list(&[0.0; 6]))
+        Some(pose_map(&[0.0; 6]))
     );
     cam.track = Some(0);
     cam.handle(typed("rename", "Sweep"));
@@ -239,7 +239,7 @@ fn an_import_reuses_an_identical_item_and_numbers_a_taken_name() {
     let long = "L".repeat(NAME_MAX + 10);
     let (cut, _) = import(&mut cam, 4, TRACKS, &long, steps_value(&[]));
     assert_eq!(cut, item("track_2", &"L".repeat(NAME_MAX)));
-    let (stage, _) = import(&mut cam, 5, POSITIONS, "Stage", pose_list(&[1.0; 6]));
+    let (stage, _) = import(&mut cam, 5, POSITIONS, "Stage", pose_map(&[1.0; 6]));
     assert_eq!(stage, item("pos_3", "Stage"));
     assert_eq!(cam.positions[0].pose, [1.0; 6]);
     let (bad, _) = import(&mut cam, 6, POSITIONS, "Bad", Value::None);

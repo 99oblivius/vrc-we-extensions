@@ -6,7 +6,9 @@ use vrc_we_sdk::{
 };
 
 use crate::icons;
-use crate::motion::{HANDLE_MAX, PATH_MAX, RAMP_RANGE, STEP_REACH, STEP_SECONDS, STEP_TURN};
+use crate::motion::{
+    HANDLE_MAX, PATH_MAX, RAMP_RANGE, STEP_KEYS, STEP_REACH, STEP_SECONDS, STEP_TURN,
+};
 use crate::{NAME_MAX, PAGE, PLAY_ENDED, POSE_FIELDS, POSITIONS, ROOT, SLIDERS, TOGGLES, TRACKS};
 
 pub(crate) fn build() -> Manifest {
@@ -45,10 +47,14 @@ pub(crate) fn build() -> Manifest {
     step.extend([handle.clone(), handle]);
     let ramp = Shape::Number(Some(Range::new(RAMP_RANGE.0, RAMP_RANGE.1)));
     step.extend([ramp.clone(), ramp]);
+    let record = |keys: &[&str], shapes: Vec<Shape>| {
+        Shape::Record(keys.iter().map(|k| (*k).to_owned()).zip(shapes).collect())
+    };
     let path = Shape::List {
-        item: Box::new(Shape::Tuple(step)),
+        item: Box::new(record(&STEP_KEYS, step)),
         max: PATH_MAX,
     };
+    let pose = record(&POSE_FIELDS, vec![Shape::Number(None); 6]);
     // A name is at most NAME_MAX characters of up to 4 bytes each.
     let name = || param("name", Shape::Text { max: NAME_MAX * 4 });
     let seconds = || {
@@ -111,26 +117,13 @@ pub(crate) fn build() -> Manifest {
                 ),
                 method(
                     "fly_to",
-                    vec![
-                        picked(
-                            "pose",
-                            Shape::Tuple(vec![Shape::Number(None); 6]),
-                            POSITIONS,
-                        ),
-                        seconds(),
-                    ],
+                    vec![picked("pose", pose.clone(), POSITIONS), seconds()],
                     Shape::None,
                     &POSE_FIELDS,
                     true,
                 ),
                 method("track", vec![name()], path, &[], false),
-                method(
-                    "position",
-                    vec![name()],
-                    Shape::Tuple(vec![Shape::Number(None); 6]),
-                    &[],
-                    false,
-                ),
+                method("position", vec![name()], pose, &[], false),
                 method("stop", Vec::new(), Shape::None, &[], false),
                 method("add_key", Vec::new(), Shape::None, &[], false),
             ],

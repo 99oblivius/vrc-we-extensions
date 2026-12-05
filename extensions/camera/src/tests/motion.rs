@@ -799,6 +799,34 @@ fn an_old_track_of_7_numbers_loads_straight_on_an_even_ramp_and_steps_round_trip
     assert_eq!(steps_of(&steps_value(&steps)), steps);
 }
 
+/// A step's map reads a key left out as 0, and a pose and a step sent as
+/// lists by an earlier version read as they did.
+#[test]
+fn a_map_leaves_out_zeros_and_a_list_still_reads() {
+    let map = |keys: &[(&str, f64)]| {
+        Value::Map(
+            keys.iter()
+                .map(|(k, n)| ((*k).to_owned(), Value::Number(*n)))
+                .collect(),
+        )
+    };
+    let numbers = |ns: &[f64]| Value::List(ns.iter().map(|n| Value::Number(*n)).collect());
+    let short = Value::List(vec![map(&[("forward", 1.0), ("seconds", 2.0)])]);
+    let listed = Value::List(vec![numbers(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0])]);
+    assert_eq!(steps_of(&short), [lin([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0])]);
+    assert_eq!(steps_of(&listed), steps_of(&short));
+    let pose = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    assert_eq!(pose_value(&pose_map(&pose)), Some(pose));
+    assert_eq!(
+        pose_value(&numbers(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])),
+        Some(pose)
+    );
+    assert_eq!(
+        pose_value(&map(&[("yaw", 90.0)])),
+        Some([0.0, 0.0, 0.0, 0.0, 90.0, 0.0])
+    );
+}
+
 #[test]
 fn closing_a_track_adds_the_way_back_kept_by_every_edit_and_joins_its_start() {
     let mut cam = straight_track(4);
@@ -1066,7 +1094,7 @@ fn every_key_holds_the_cameras_optics_and_a_play_applies_them_at_each_key() {
     assert!(
         steps
             .iter()
-            .all(|s| matches!(s, Value::List(v) if v.len() == WIRE)),
+            .all(|s| matches!(s, Value::Map(keys) if keys.len() == WIRE)),
         "what crosses has no optics"
     );
 }

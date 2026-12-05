@@ -90,6 +90,21 @@ impl Resume {
 pub(crate) type Step = [f32; 15];
 pub(crate) const WIRE: usize = 11;
 
+/// The keys of a step as a script's map, in [`Step`] order up to [`WIRE`].
+pub(crate) const STEP_KEYS: [&str; WIRE] = [
+    "right",
+    "up",
+    "forward",
+    "pitch",
+    "yaw",
+    "roll",
+    "seconds",
+    "handle_leave",
+    "handle_arrive",
+    "ramp_leave",
+    "ramp_arrive",
+];
+
 /// Zoom, focal distance, aperture and exposure ([`OPTIC_FIELDS`]) at a key,
 /// stored in a step from index [`OPTICS`].
 pub(crate) type Optics = [f32; 4];

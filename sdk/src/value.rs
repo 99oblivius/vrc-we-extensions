@@ -15,6 +15,9 @@ pub enum Value {
     Number(f64),
     Text(String),
     List(Vec<Value>),
+    /// Keys in the order they were first set, each with its value. None is
+    /// the absence: an entry holding it is left out where it is delivered.
+    Map(Vec<(String, Value)>),
 }
 
 /// The Wex type of a field, a parameter or a result.
@@ -25,6 +28,7 @@ pub enum Type {
     Number,
     Text,
     List,
+    Map,
 }
 
 impl Value {
@@ -35,6 +39,7 @@ impl Value {
             Value::Number(_) => Type::Number,
             Value::Text(_) => Type::Text,
             Value::List(_) => Type::List,
+            Value::Map(_) => Type::Map,
         }
     }
 }
@@ -62,6 +67,15 @@ pub enum Shape {
     },
     /// Exactly these items, in order: a Wex list of that length.
     Tuple(Vec<Shape>),
+    /// At most `max` keys, each at most [`TEXT_MAX`] bytes and holding a
+    /// `value`.
+    Map {
+        value: Box<Shape>,
+        max: usize,
+    },
+    /// Only these keys, each holding its own shape: a Wex map whose keys
+    /// are named. A key left out holds none.
+    Record(Vec<(String, Shape)>),
 }
 
 /// The longest text a shape may hold, in bytes.
@@ -70,7 +84,7 @@ pub const TEXT_MAX: usize = 4096;
 /// The most items a list or tuple may hold.
 pub const LIST_MAX: usize = 1024;
 
-/// The deepest lists may nest: a list of lists.
+/// The deepest lists and maps may nest: a list of lists, a map of lists.
 pub const DEPTH_MAX: usize = 2;
 
 /// The most numbers, bools and texts one call or write may carry.
@@ -84,6 +98,7 @@ impl Shape {
             Shape::Number(_) => Type::Number,
             Shape::Text { .. } => Type::Text,
             Shape::List { .. } | Shape::Tuple(_) => Type::List,
+            Shape::Map { .. } | Shape::Record(_) => Type::Map,
         }
     }
 
@@ -93,31 +108,40 @@ impl Shape {
             Shape::Text { .. } => true,
             Shape::List { item, .. } => item.holds_text(),
             Shape::Tuple(items) => items.iter().any(Shape::holds_text),
+            // Its keys are text.
+            Shape::Map { .. } => true,
+            Shape::Record(fields) => fields.iter().any(|(_, s)| s.holds_text()),
             Shape::None | Shape::Bool | Shape::Number(_) => false,
         }
     }
 
-    /// The most numbers, bools and texts a value of it carries.
+    /// The most numbers, bools and texts a value of it carries, a map's keys
+    /// included. A record's keys are its declaration's, as a tuple's places
+    /// are, and count as nothing.
     pub(crate) fn leaves(&self) -> usize {
         match self {
             Shape::None => 0,
             Shape::Bool | Shape::Number(_) | Shape::Text { .. } => 1,
             Shape::List { item, max } => item.leaves().saturating_mul(*max),
             Shape::Tuple(items) => items.iter().map(Shape::leaves).sum(),
+            Shape::Map { value, max } => (1 + value.leaves()).saturating_mul(*max),
+            Shape::Record(fields) => fields.iter().map(|(_, s)| s.leaves()).sum(),
         }
     }
 
-    /// Lists nested inside it, itself included.
+    /// Lists and maps nested inside it, itself included.
     pub(crate) fn depth(&self) -> usize {
         match self {
             Shape::List { item, .. } => 1 + item.depth(),
             Shape::Tuple(items) => 1 + items.iter().map(Shape::depth).max().unwrap_or(0),
+            Shape::Map { value, .. } => 1 + value.depth(),
+            Shape::Record(fields) => 1 + fields.iter().map(|(_, s)| s.depth()).max().unwrap_or(0),
             _ => 0,
         }
     }
 
-    /// Ranges are sound, texts and lists within the ceilings, tuples not
-    /// empty.
+    /// Ranges are sound, texts, lists and maps within the ceilings, tuples
+    /// and records not empty, a record's keys distinct.
     pub(crate) fn sound(&self) -> bool {
         match self {
             Shape::None | Shape::Bool | Shape::Number(None) => true,
@@ -130,6 +154,19 @@ impl Shape {
                 !items.is_empty()
                     && items.len() <= LIST_MAX
                     && items.iter().all(|i| !matches!(i, Shape::None) && i.sound())
+            }
+            Shape::Map { value, max } => {
+                *max <= LIST_MAX && !matches!(**value, Shape::None) && value.sound()
+            }
+            Shape::Record(fields) => {
+                !fields.is_empty()
+                    && fields.len() <= LIST_MAX
+                    && fields.iter().enumerate().all(|(i, (key, shape))| {
+                        key.len() <= TEXT_MAX
+                            && fields[..i].iter().all(|(k, _)| k != key)
+                            && !matches!(shape, Shape::None)
+                            && shape.sound()
+                    })
             }
         }
     }
@@ -189,17 +226,67 @@ impl Shape {
                 .map(|(s, v)| s.check(name, v))
                 .collect::<Result<_, _>>()
                 .map(Value::List),
+            (Shape::Map { max, .. }, Value::Map(entries)) if entries.len() > *max => {
+                Err(CheckError::TooMany {
+                    name: name.to_owned(),
+                    max: *max,
+                })
+            }
+            (Shape::Map { value, .. }, Value::Map(entries)) => {
+                Self::check_entries(name, entries, |key| {
+                    if key.len() > TEXT_MAX {
+                        return Err(CheckError::TooLong {
+                            name: name.to_owned(),
+                            max: TEXT_MAX,
+                        });
+                    }
+                    Ok(&**value)
+                })
+            }
+            (Shape::Record(fields), Value::Map(entries)) => {
+                Self::check_entries(name, entries, |key| {
+                    fields
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, shape)| shape)
+                        .ok_or_else(|| CheckError::Key {
+                            name: name.to_owned(),
+                            key: key.to_owned(),
+                        })
+                })
+            }
             (_, value) => Ok(value),
         }
     }
 }
 
+impl Shape {
+    /// A map's entries as they are delivered: each key's value checked
+    /// against the shape `shape_of` gives the key, an entry holding none
+    /// left out.
+    fn check_entries<'a>(
+        name: &str,
+        entries: Vec<(String, Value)>,
+        shape_of: impl Fn(&str) -> Result<&'a Shape, CheckError>,
+    ) -> Result<Value, CheckError> {
+        let mut checked = Vec::with_capacity(entries.len());
+        for (key, value) in entries {
+            let shape = shape_of(&key)?;
+            if value != Value::None {
+                checked.push((key, shape.check(name, value)?));
+            }
+        }
+        Ok(Value::Map(checked))
+    }
+}
+
 impl Value {
-    /// Whether it is or holds text.
+    /// Whether it is or holds text, a map's keys included.
     pub fn holds_text(&self) -> bool {
         match self {
             Value::Text(_) => true,
             Value::List(items) => items.iter().any(Value::holds_text),
+            Value::Map(entries) => !entries.is_empty(),
             Value::None | Value::Bool(_) | Value::Number(_) => false,
         }
     }
