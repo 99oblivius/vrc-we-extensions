@@ -69,6 +69,14 @@ A group whose scope the token lacks is not subscribed, and the page names it and
 
 No OAuth crate is used, and none would fit: `twitch_oauth2` and the older `twitch-oauth` are async clients with their own HTTP stack, client secrets and redirect listeners. A sandboxed module has no socket, no clock and no HTTP of its own, because the host makes every request. The flow above is the whole client.
 
+## Privacy
+
+The extension runs inside the client on your device. Its author receives nothing from it.
+
+- It signs in with your Twitch account. Its tokens are kept in your operating system's credential store, and the account's name, id and granted scopes in the client's own storage. **Forget the token** removes all three.
+- What Twitch sends it, such as chat messages and the names of those who chat, redeem, subscribe, cheer, raid or follow, stays in memory for your mappings and scripts. It is stored nowhere, and none of its fields is shared with contacts.
+- It reaches only the Twitch hosts listed above, under [Twitch's privacy notice](https://www.twitch.tv/p/legal/privacy-notice/).
+
 ## Files
 
 | File | What lives there |

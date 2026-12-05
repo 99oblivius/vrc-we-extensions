@@ -91,7 +91,7 @@ index = true
 disclosures = ["account"]
 ```
 
-`disclosures` is the author's own list: what the extension can do that the manifest's grants do not already say (`device_control` for one that drives hardware on your network, `account` for one that needs an account with a service it connects to, or any identifier you choose). The client prints each one as written — its own sentence for those two, your words for anything else — beside the extension's details before it installs, and summarises a repository's set when the repository is added.
+`disclosures` is the author's own list: what the extension can do that the manifest's grants do not already say (`device_control` for one that drives hardware on your network, `account` for one that needs an account with a service it connects to, or any identifier you choose). The client prints each one as written — its own sentence for those two, your words for anything else — beside the extension's details before it installs.
 
 `cargo run -p index -- --name vrc-we-extensions --out dist` writes `dist/index.json` and copies each module beside it, hashed. A client refuses a module whose name, version or author differs from its entry, so a module reads them from Cargo as the template does (`env!("CARGO_PKG_VERSION")`, `cargo_authors(env!("CARGO_PKG_AUTHORS"))`). Its `min_boundary` is the SDK's `BOUNDARY_VERSION`, so a client refuses an extension built for a boundary it does not have.
 
@@ -103,3 +103,12 @@ does not mean, and what the store sees of it: [POLICY.md](POLICY.md).
 ## Status
 
 CI runs format, clippy, tests, a wasm build and an index. The tag-driven release publishes them. A tag names one version for the whole workspace.
+
+## Contact
+
+oblivius (Livi)
+
+- Discord: https://discord.gg/B9DRpBMd6U, for feedback, questions and SDK requests ([CONTRIBUTING.md](CONTRIBUTING.md#shaping-the-sdk))
+- Email: projects@oblivius.dev
+
+Report a vulnerability privately, as [SECURITY.md](SECURITY.md) describes, never in a public issue.

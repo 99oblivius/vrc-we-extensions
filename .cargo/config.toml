@@ -4,4 +4,4 @@
 [alias]
 wasm = "build --release --target wasm32-unknown-unknown"
 # The whole set, built and copied beside the index.
-modules = "run -q -p index -- --name official --out dist"
+modules = "run -q -p index -- --name vrc-we-extensions --out dist"

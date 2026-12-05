@@ -126,5 +126,9 @@ The loop is the same for all three:
 ```bash
 cargo wasm -p template          # build the module
 cargo test -p template          # drive it with events, assert the commands
-cargo run -p index -- --name official --out dist   # hash it into an index
+cargo run -p index -- --name vrc-we-extensions --out dist   # hash it into an index
 ```
+
+## Requests
+
+An event, a command or a shape your extension needs and the SDK lacks is a request worth making: [Shaping the SDK](../CONTRIBUTING.md#shaping-the-sdk).

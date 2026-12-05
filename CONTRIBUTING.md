@@ -24,6 +24,15 @@ The client hosts these modules; its own checks stay the boundary, so an extensio
 
 An extension's own tests run in this workspace; a change to the camera or the template keeps `cargo test --workspace` green.
 
+## Shaping the SDK
+
+Requests to expand or adapt the SDK are welcome: an event, a command, a field
+or a shape that would let an extension do what it can't today, or do it better.
+Open an issue that says what the extension needs and why, or bring it to the
+[Discord server](https://discord.gg/B9DRpBMd6U). A change that widens the
+boundary is weighed against what the client must keep enforcing, and lands with
+a `BOUNDARY_VERSION` bump where an older module would not read it.
+
 ## Inclusion
 
 An extension reaches the index by passing the rules in [POLICY.md](POLICY.md):

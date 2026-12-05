@@ -14,10 +14,24 @@ An extension may be listed when:
 - its manifest declares its network grants, and its `Cargo.toml` declares the
   disclosures a person should read before installing it (`[package.metadata.vrc-we] disclosures`);
 - where its users must accept terms of the author's or a service's, it links to
-  them (`terms` in the manifest), so the client can show them before an install.
+  them (`terms` in the manifest), so the client can show them before an install;
+- where those terms, or a service it uses, require an age, its terms say so;
+- where it sends data about a person off the device, its README says what, to
+  whom and why, and links that recipient's privacy notice;
+- its author gives a way to report a vulnerability privately.
 
 An extension that needs its own service, its own repository or a paid account
 may be listed. The listing says what it needs; the service is the author's.
+
+## What is not listed
+
+- malware, or an extension that hides what it does;
+- an extension made to harm, harass, deceive or defame anyone, or to publish
+  unlawful content;
+- one that collects data about a person without that person's knowledge;
+- adult content, or an extension presented as adult;
+- one presented as part of vrc-WiredExpressions, or as made or endorsed by its
+  author, when it is not.
 
 ## What listing means
 
@@ -36,6 +50,7 @@ An extension is removed from the index when:
 
 - it does something its manifest, its disclosures or this policy does not
   declare;
+- it becomes something this policy does not list;
 - it serves code that its listed source does not build;
 - its author asks people to run it outside these terms;
 - its author asks for its removal, or the maintainer cannot keep listing it.
@@ -45,7 +60,8 @@ does not remove an extension because a repository stopped listing it.
 
 ## Reports
 
-Report a problem with an extension through this repository's issues. The
+Report a problem with an extension through this repository's issues, and a
+vulnerability privately, as [SECURITY.md](SECURITY.md) describes. The
 maintainer reads them and acts on what this policy names. Nothing here monitors
 what an installed extension does at runtime; the client's sandbox and the grants
 a person approved are the boundary.
