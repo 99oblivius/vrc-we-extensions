@@ -113,7 +113,7 @@ oblivius (Livi)
 
 Report a vulnerability privately, as [SECURITY.md](SECURITY.md) describes, never in a public issue.
 
-## AI use
+## AI transparency
 
 vrc-WiredExpressions was created by a solo developer, who made every design, protocol, security, and graphical decision. Its code and icons were created in collaboration with AI tools, and are reviewed, tested, and maintained by the developer. Its localizations were co-written with AI assistance and peer-reviewed by speakers of each language.
 
