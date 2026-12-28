@@ -1,6 +1,4 @@
-//! The camera's behaviour, driven as events and asserted as commands. One
-//! file per subject: how motion works, what the library keeps, and what the
-//! module declares and shows.
+//! Sends the camera events and checks the commands it returns.
 
 mod library;
 mod motion;

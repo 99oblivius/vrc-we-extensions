@@ -1,6 +1,6 @@
 [package]
 name = "vrc-we-sdk"
-description = "The boundary between vrc-WiredExpressions and its extensions"
+description = "The SDK for vrc-WiredExpressions extensions"
 license = "Apache-2.0"
 version.workspace = true
 edition.workspace = true
@@ -11,5 +11,76 @@ publish.workspace = true
 [dependencies]
 base64 = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+# Used by `export!`.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+serde_json = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[[example]]
+name = "avatar_parameters"
+crate-type = ["cdylib"]
+test = true
+
+[[example]]
+name = "contacts"
+crate-type = ["cdylib"]
+test = true
+
+[[example]]
+name = "files"
+crate-type = ["cdylib"]
+test = true
+
+[[example]]
+name = "game"
+crate-type = ["cdylib"]
+test = true
+
+[[example]]
+name = "http"
+crate-type = ["cdylib"]
+test = true
+
+[[example]]
+name = "lan_device"
+crate-type = ["cdylib"]
+test = true
+
+[[example]]
+name = "notification"
+crate-type = ["cdylib"]
+test = true
+
+[[example]]
+name = "osc_input"
+crate-type = ["cdylib"]
+test = true
+
+[[example]]
+name = "pick_list"
+crate-type = ["cdylib"]
+test = true
+
+[[example]]
+name = "saved_setting"
+crate-type = ["cdylib"]
+test = true
+
+[[example]]
+name = "secret"
+crate-type = ["cdylib"]
+test = true
+
+[[example]]
+name = "websocket"
+crate-type = ["cdylib"]
+test = true
+
+[[example]]
+name = "windows"
+crate-type = ["cdylib"]
+test = true

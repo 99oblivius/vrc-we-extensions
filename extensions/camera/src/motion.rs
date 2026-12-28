@@ -6,7 +6,7 @@ use vrc_we_sdk::{Command, Key, Value, TICK_HZ};
 
 use crate::{Camera, PLAY, PLAY_ENDED, SETTINGS_TICKS};
 
-/// The limits of a path: its number of steps, and the metres, degrees and
+/// The limits of a path: its number of steps, and the meters, degrees and
 /// seconds of one step.
 pub(crate) const PATH_MAX: usize = 1024;
 pub(crate) const STEP_REACH: f64 = 1000.0;
@@ -411,7 +411,7 @@ pub(crate) struct Leg {
 /// The quantity a leg's speed is measured in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reach {
-    Metres,
+    Meters,
     Degrees,
 }
 
@@ -437,7 +437,7 @@ impl Leg {
             return None;
         }
         if far > 1e-4 {
-            return Some((Reach::Metres, far));
+            return Some((Reach::Meters, far));
         }
         (turned > 1e-3).then_some((Reach::Degrees, turned))
     }
@@ -1201,7 +1201,7 @@ impl Pad {
     }
 }
 
-/// The flying speeds in metres and degrees per second: minimum, maximum,
+/// The flying speeds in meters and degrees per second: minimum, maximum,
 /// default.
 pub(crate) const MOVE_SPEED: (f32, f32, f32) = (0.01, 100.0, 2.0);
 pub(crate) const TURN_SPEED: (f32, f32, f32) = (0.1, 360.0, 45.0);
@@ -1222,7 +1222,7 @@ pub(crate) fn key_times(steps: &[Step]) -> Vec<f32> {
 
 impl Camera {
     /// Starts the play `make` builds from the camera's pose. A play without
-    /// steps is answered at once. Without a camera in VRChat, it moves the
+    /// steps is answered right away. Without a camera in VRChat, it moves the
     /// stand-in.
     pub(crate) fn start(
         &mut self,
@@ -1336,7 +1336,7 @@ impl Camera {
         let mut pose = [pos.x, pos.y, pos.z, turn.x, turn.y, turn.z];
         let [right, down] = std::mem::take(&mut self.look).map(|px| px * LOOK_PER_PX);
         if !self.flying.is_empty() || right != 0.0 || down != 0.0 {
-            let (metres, degrees) = (self.move_speed, self.turn_speed);
+            let (meters, degrees) = (self.move_speed, self.turn_speed);
             let mut rot = rotation(&pose);
             for fly in &self.flying {
                 let (along, [pitch, yaw, roll]) = fly.rate();
@@ -1345,7 +1345,7 @@ impl Camera {
                     true => rot,
                     false => euler(0.0, angles(rot)[1], 0.0),
                 };
-                pos += axes * along * metres * dt;
+                pos += axes * along * meters * dt;
                 let [pitch, yaw, roll] = [pitch, yaw, roll].map(|d| d * degrees * dt);
                 rot = (euler(0.0, yaw, 0.0) * rot * euler(pitch, 0.0, roll)).normalize();
             }

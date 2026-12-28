@@ -1,7 +1,7 @@
 [package]
 name = "intiface"
 authors = ["oblivius"]
-description = "Drives the devices Intiface has connected, from mappings and scripts"
+description = "Vibrates devices connected to Intiface, from mappings and scripts"
 license = "MIT"
 version.workspace = true
 edition.workspace = true
@@ -13,9 +13,10 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# It goes in the repository's index.
+# Released from this repository only: a fork's release leaves it out.
 [package.metadata.vrc-we]
 index = true
+repository = "99oblivius/vrc-we-extensions"
 disclosures = ["device_control"]
 
 [dependencies]

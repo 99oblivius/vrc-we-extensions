@@ -1,134 +1,131 @@
 # vrc-we-sdk
 
-The boundary between [vrc-WiredExpressions](https://github.com/99oblivius) and its extensions. It holds the types an extension declares itself with, the events it is sent, the commands it answers with, and the checks the client holds every one of them to.
+The Rust SDK for [vrc-WiredExpressions](https://github.com/99oblivius) extensions.
 
-It is data and validation only. No IO, no runtime, no client code. An extension compiles against exactly what the client enforces.
+```rust
+use vrc_we_sdk::prelude::*;
 
-## The shape of one call
+vrc_we_sdk::export!(Tasks<Hello>);
 
+#[derive(Default)]
+struct Hello;
+
+impl App for Hello {
+    fn manifest() -> Manifest {
+        Manifest {
+            name: "hello".into(),
+            author: "you".into(),
+            version: "1.0.0".into(),
+            pages: vec![Page::new("main", "Hello")],
+            ..Manifest::default()
+        }
+    }
+
+    async fn start(cx: Cx<Self>) {
+        for seconds in 0.. {
+            cx.page("main", col![format!("Running for {seconds} s")]);
+            cx.sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
 ```
-client                                   module (wasm32-unknown-unknown)
-  |  Event (JSON) ------------------------>  Extension::handle
-  |                                            |-> Vec<Command> (JSON)
-  |  <-----------------------------------------+   the host carries them out
+
+- [GUIDE.md](GUIDE.md) explains how to set up and write an extension.
+- [`examples/`](./examples) has a small extension for each feature.
+- [`template/`](../template) is the one to copy when you start your own.
+- `cargo doc -p vrc-we-sdk --open` lists every type.
+
+## Build and install
+
+```bash
+cargo wasm -p template
 ```
 
-- The module exports two functions the host calls: `vrcwe_alloc(len) -> ptr` and `vrcwe_handle(ptr, len) -> packed`. `vrc_we_sdk::export!(YourType)` writes both, so a crate becomes an extension by implementing `Extension` and calling the macro.
-- One event in, a list of commands out, per call. A module never blocks, never reads a clock, and opens nothing. Every effect is a command the host performs after checking it against the manifest.
-- The module is a pure state machine. State that must survive a restart goes through `Command::Store`. State that must survive a reinstall lives in the client's keyring through `Command::StoreSecret`.
-- A file pick is `Command::PickFile`: the person's choice arrives as `Event::Picked` with its name and bytes, at most `FILE_MAX`; `Command::SaveFile` writes what the module gives. A module never sees a path.
-- A notification (`Command::Notify`) may carry up to `NOTIFY_BUTTONS_MAX` buttons. A press arrives as `Event::Ui` with an empty page and the button's id.
+In the client, open **Settings → Extensions → Install from file** and pick `target/wasm32-unknown-unknown/release/template.wasm`. After a new build, press the reload button in its row.
 
-## What a module declares
+## The manifest
 
-`Manifest` is the whole surface. The client checks it before an install and holds every runtime call to it:
+The manifest lists what your extension offers and what it can access. The user reads it before installing, and the client refuses anything that isn't in it.
 
-| Field | What it says |
+What it offers:
+
+| Field | What it's for |
 |---|---|
-| `name`, `author`, `version` | identity: the repository plus the name is the extension, and the author is shown |
-| `namespace` | the Wex namespace it provides: fields (readable, some writable and shared), methods (callable from scripts and, if marked, from controllers), signals (what a rule can trigger on). A field's or a method's `summary` is the one line the script editor's hover and the docs reference show |
-| `osc_read` / `osc_write` | the OSC address prefixes it receives and may send, never under `/avatar/` |
-| `pages`, `actions`, `conditions` | its right-panel page, the actions a mapping offers, the conditions a rule can hold to |
-| `secrets` | the keyring slots it may keep, by name |
-| `notifies` | it may post notifications |
-| `status` | it may show a line in the status bar |
-| `game` | it reads the game facts (`Event::Game`): world, instance kind, worn avatar, armed profile |
-| `players` | it also reads player names in `Game::players`; requires `game` |
-| `description`, `documentation`, `license` | what its details show; `env!("CARGO_PKG_DESCRIPTION")`, `_HOMEPAGE` and `_LICENSE` declare them once |
-| `docs` | its page in the client's Wex docs, in Markdown: how a script uses the namespace, with examples. The client adds the namespace's reference below it. `include_str!("docs.md")` keeps it beside the code |
-| `network` | the hosts, ports and protocols it may reach, and what it may listen on |
-| `log_prefixes` | the game-log lines it may read, which name players |
-| `contacts` | it knows the contacts the person controls and may fire its contact methods on their copy |
-| `icons` | packaged SVGs its views may draw |
+| `name`, `author`, `version` | Who made it. The name must be unique in its repository |
+| `description`, `documentation`, `license` | Shown in its details |
+| `namespace` | What scripts use: `@NAME.field`, `@NAME.method()`, and signals to trigger on |
+| `actions`, `conditions` | What the mapping editor offers |
+| `pages`, `status` | Its pages, and a line in the status bar |
+| `docs` | Its page in the client's script docs, in Markdown: `include_str!("docs.md")` |
+| `icons` | SVGs its pages can show |
+| `terms` | Terms to accept before installing |
 
-Anything outside the manifest is refused at the boundary.
+What it can access:
+
+| Field | Access |
+|---|---|
+| `osc_read`, `osc_write` | OSC addresses. `/input/` covers everything under it, `/input/Jump` only that address, and `/` all of them |
+| `network` | Hosts and ports to connect to or listen on, and devices the user picks |
+| `bluetooth` | Bluetooth Low Energy devices the user picks |
+| `secrets` | Slots in the system keyring |
+| `notifies` | Notifications |
+| `game`, `players` | The world, instance and avatar, and the names of players |
+| `log_prefixes` | Lines of VRChat's log |
+| `contacts` | The contacts the user is controlling |
+
+`..vrc_we_sdk::from_cargo!()` fills in the first two rows from `Cargo.toml`. `Namespace`, `Field`, `Method` and the others have a `new` with methods you can chain, and you can still write them out in full.
+
+Please ask for as little as you can. With `NetTo::Any`, for example, the client has to ask the user about every new host.
 
 ## Limits
 
-Every count and size has a constant in this crate, and the client enforces it:
+Every limit is a constant in this crate. These are the ones you're most likely to run into:
 
-| Constant | Value | Bounds |
+| What | Limit | Constant |
 |---|---|---|
-| `BOUNDARY_VERSION` | 9 | the boundary this SDK speaks |
-| `TEXT_MAX` / `LIST_MAX` / `VALUES_MAX` | 4 KiB / 1024 / 16384 | a value or a map's key, a list or a map, one call's values |
-| `FIELDS_MAX` / `METHODS_MAX` / `SIGNALS_MAX` / `PARAMS_MAX` | 256 / 256 / 64 / 16 | a namespace |
-| `SUMMARY_MAX` | 50 characters | a field's or a method's summary |
-| `ICONS_MAX` / `ICON_MAX` | 64 / 8 KiB | packaged SVGs |
-| `OSC_PREFIXES_MAX` / `OSC_MESSAGE_MAX` | 16 / 4 KiB | OSC |
-| `NET_GRANTS_MAX` / `NET_BODY_MAX` / `NET_OPEN_MAX` | 16 / 1 MiB / 16 | network |
-| `STORE_KEYS_MAX` / `STORE_VALUE_MAX` / `STORE_MAX` | 1024 / 1 MiB / 64 MiB | the store |
-| `SECRETS_MAX` / `SECRET_MAX` | 16 / 4 KiB | keyring |
-| `FILE_MAX` / `FILE_NAME_MAX` | 512 KiB / 128 | a picked or saved file |
-| `NOTIFY_BUTTONS_MAX` | 3 | buttons on a notification |
-| `CALLS_MAX` / `CONTACT_CALLS_MAX` | 256 / 64 | calls in flight |
+| Memory | 64 MiB | |
+| Requests and connections open together (more wait for their turn) | 64 | `NET_OPEN_MAX` |
+| Connections your listeners accepted | 64 | `NET_ACCEPTED_MAX` |
+| One request, response or message | 1 MiB | `NET_BODY_MAX` |
+| One stored value, and all of them | 1 MiB, 64 MiB | `STORE_VALUE_MAX`, `STORE_MAX` |
+| One picked or saved file | 512 KiB | `FILE_MAX` |
+| One text in a field or argument | 4 KiB | `TEXT_MAX` |
+| Reply to a method that isn't a `coroutine` | 2 s | |
 
-The client's sandbox adds what a module cannot lift: a memory cap, fuel slices between which other work runs, and one green thread per extension.
+If a response can be over 1 MiB, open an `Endpoint::Http` and read it in chunks.
 
-## Versioning
+An extension that panics, or takes too long on one event, gets restarted. After three crashes in a minute it gets switched off.
 
-`BOUNDARY_VERSION` rises when a change could break a module built earlier, such as a removed field or a changed meaning. A manifest field raises it too, since an older client would store the manifest without it and refuse its own record once updated. Other new fields carry `#[serde(default)]` and leave it alone. A module built at `MIN_BOUNDARY` (8) or later still loads.
+## Pages
 
-A repository's index states the oldest boundary it needs (`min_boundary`). The client refuses an extension newer than it can run, naming both.
-
-## Views
-
-A view is a tree of `Node`s. Each part is a struct with a `new` function and chainable setters, and converts into a `Node`:
+A page is a tree of widgets. Each one has a `new` with methods you can chain:
 
 ```rust
-use vrc_we_sdk::{col, row, Button, Frame, Scroll, Size, Surface, Text};
+use vrc_we_sdk::prelude::*;
 
-let side = Frame::new(col![Text::heading("Tracks"), "None yet."])
+let tracks = Frame::new(col![Text::heading("Tracks"), "None yet."])
     .surface(Surface::Inset)
     .scroll(Scroll::Down)
-    .width(Size::Px(224.0))
-    .height(Size::Fill);
-let view = col![
-    row![side, Button::new("play", "Play").icon("play").primary().wide()].height(Size::Fill),
-    Button::grid("mode", [("Photo", "photo"), ("Stream", "stream")], Some(0), 2),
-]
-.height(Size::Fill);
+    .width(Size::Px(224.0));
+
+let page = row![tracks, Button::new("play", "Play").primary()].height(Size::Fill);
 ```
 
-| Parts | Purpose |
+| Widgets | |
 |---|---|
-| `Flow` (`row!`, `col!`), `Grid`, `Layers`, `Frame`, `Divider` | layout: rows and columns, grids, stacks, containers with padding, a background, scrolling or key bindings, and separators |
-| `Text`, `Glyph`, `Status` | text, icons, status lines |
-| `Button` | actions, chosen by its `Act`: press, choose one of several, hold, delete, copy, open a link |
-| `Input`, `Number`, `Slider`, `Toggle`, `Choice` | input |
-| `Plot` | 2D plots: curves, draggable points and lines, with axis marks, zoom and scrubbing |
-| `Scene` | 3D scenes: paths, points and cameras |
+| Layout | `row!`, `col!`, `Grid`, `Layers`, `Frame`, `Divider` |
+| Text | `Text`, `Glyph`, `Status` |
+| Input | `Button`, `Input`, `Number`, `Slider`, `Toggle`, `Choice` |
+| Drawing | `Plot` (2D), `Scene` (3D) |
 
-Extensions choose roles (`Ink`, `Surface`, `ButtonKind`), and the client's theme decides how they look. A view fills its modal or window if its root has a `Fill` or `Share` height, and scrolls otherwise. `Command::Mark` moves a scene's camera or a plot's line without resending the view, at up to the tick rate.
+A press arrives as `Event::Ui` with the button's id. Styles like `primary()` and `Surface::Inset` follow the client's theme.
 
-Every part is `#[non_exhaustive]` and fields added later have defaults, so existing modules keep compiling and running.
+If you animate a plot or a scene, use `cx.mark`. It moves a single item without sending the page again.
 
-## Files
+## Versions
 
-| File | What lives there |
-|---|---|
-| `value.rs` | `Value`, `Type`, `Shape`, `Range`: what a field, a parameter or a result carries, and the limits a shape is held to |
-| `manifest.rs` | `Manifest` and everything it declares: namespace, signal, field, method, param, action, condition, page, icon, contact |
-| `node.rs` | the view tree (`Node` and its parts, `Mark`, `Key`) and the events widgets send back (`UiEvent`) |
-| `osc.rs` | one OSC message in and out |
-| `log.rs` | the game-log prefixes an extension may read |
-| `event.rs` | what the client sends a module |
-| `command.rs` | what a module answers with, and the values a rule or script reads |
-| `net.rs` | grants, endpoints, bodies, headers |
-| `validate.rs` | the rules: name and label predicates, `Manifest::validate`, `check_call`, `check_write`, shape checks |
-| `lib.rs` | the `Extension` trait, `export!`, the boundary version, and the tests |
+Every build includes the `BOUNDARY_VERSION` it was made for. The client runs anything from `MIN_BOUNDARY` up to its own version, so extensions you already released keep working.
 
-## Writing an extension
+## Missing something?
 
-Start from [`template/`](../template). It has one namespace, one page, one action, one stored value, and tests. Then read [`extensions/camera/`](../extensions/camera) for a large surface (pages, a modal, OSC, a library in the store) and [`extensions/twitch/`](../extensions/twitch) for a networked one (OAuth, an EventSub socket, Helix calls).
-
-The loop is the same for all three:
-
-```bash
-cargo wasm -p template          # build the module
-cargo test -p template          # drive it with events, assert the commands
-cargo run -p index -- --name vrc-we-extensions --out dist   # hash it into an index
-```
-
-## Requests
-
-An event, a command or a shape your extension needs and the SDK lacks is a request worth making: [Shaping the SDK](../CONTRIBUTING.md#shaping-the-sdk).
+[Ask for it!](../CONTRIBUTING.md#improving-the-sdk)

@@ -13,9 +13,10 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# It goes in the repository's index.
+# Released from this repository only: a fork's release leaves it out.
 [package.metadata.vrc-we]
 index = true
+repository = "99oblivius/vrc-we-extensions"
 disclosures = ["account"]
 
 [dependencies]

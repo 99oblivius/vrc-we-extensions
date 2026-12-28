@@ -13,10 +13,10 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# It goes in the repository's index: the generator reads this, the version
-# and the description from here, so nothing is restated.
+# Released from this repository only: a fork's release leaves it out.
 [package.metadata.vrc-we]
 index = true
+repository = "99oblivius/vrc-we-extensions"
 disclosures = []
 
 [dependencies]

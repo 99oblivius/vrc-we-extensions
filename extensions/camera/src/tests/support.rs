@@ -65,7 +65,7 @@ pub(super) fn reply_of(out: &[Command], id: u64) -> Option<Value> {
 pub(super) fn sent_pose(out: &[Command]) -> Option<[f32; 6]> {
     out.iter().find_map(|c| match c {
         Command::Osc(m) if m.addr == POSE => {
-            let v: Vec<f32> = m.args.iter().filter_map(arg_f32).collect();
+            let v: Vec<f32> = m.args.iter().filter_map(OscArg::as_f32).collect();
             v.try_into().ok()
         }
         _ => None,
@@ -97,7 +97,7 @@ pub(super) fn stored(out: &[Command]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Timer `id` firing; every one at the same time, so each play step is one
+/// Timer `id` firing. The time is always the same, so each play step is one
 /// `FRAME`.
 pub(super) fn timer(id: &str) -> Event {
     Event::Timer {
@@ -116,8 +116,8 @@ pub(super) fn known(pose: [f32; 6]) -> Camera {
     cam
 }
 
-/// Steps the plays until none is left (or `max` steps): the camera's pose
-/// after each step and the calls answered, in order.
+/// Runs the plays until they end, or for `max` steps. Returns the camera's pose
+/// after each step, and the calls answered, in order.
 pub(super) fn run_plays(cam: &mut Camera, max: usize) -> (Vec<[f32; 6]>, Vec<u64>) {
     let (mut poses, mut ids) = (Vec::new(), Vec::new());
     for _ in 0..max {
@@ -176,7 +176,7 @@ pub(super) fn number_in(page: &str, id: &str, value: f64) -> Event {
     )
 }
 
-/// What `node` shows, in order: each part's id, and its value or words.
+/// The parts `node` shows, in order: each one's id, and its value or text.
 pub(super) fn texts(node: &Node, into: &mut Vec<String>) {
     use vrc_we_sdk::Act;
     node.each(&mut |n| match n {
@@ -201,7 +201,7 @@ pub(super) fn texts(node: &Node, into: &mut Vec<String>) {
     });
 }
 
-/// The first of `node`'s parts that `pick` takes.
+/// The first part of `node` that `pick` returns something for.
 pub(super) fn part<'a, T>(
     node: &'a Node,
     mut pick: impl FnMut(&'a Node) -> Option<T>,
@@ -215,7 +215,7 @@ pub(super) fn part<'a, T>(
     found
 }
 
-/// What the last published view of the page (or of the editor) shows.
+/// The parts of the last published view of the page, or of the editor.
 pub(super) fn shown(cam: &Camera, editor: bool) -> Vec<String> {
     let node = match editor {
         true => cam.shown_editor.as_ref(),
@@ -266,8 +266,8 @@ pub(super) fn options(out: &[Command], list: &str) -> Option<Vec<Item>> {
     })
 }
 
-/// A track of `keys` world poses recorded from `start` with the editor,
-/// open and chosen.
+/// A track recorded in the editor, with the world poses `keys` after `start`.
+/// It is open and selected.
 pub(super) fn recorded(start: [f32; 6], keys: &[[f32; 6]]) -> Camera {
     let mut cam = known(start);
     cam.handle(press("open_editor"));
@@ -287,7 +287,8 @@ pub(super) fn key_poses(cam: &Camera) -> Vec<[f32; 6]> {
         .collect()
 }
 
-/// The same place, and the same view and up within about 0.06°.
+/// Whether two poses are in the same place and face the same way, within about
+/// 0.06°.
 pub(super) fn same_pose(a: [f32; 6], b: [f32; 6]) -> bool {
     let (ra, rb) = (rotation(&a), rotation(&b));
     position(&a).distance(position(&b)) < 1e-3
@@ -306,7 +307,7 @@ pub(super) const KEYS: [[f32; 6]; 3] = [
 
 pub(super) const HERE: [f32; 6] = [5.0, 3.0, -2.0, 5.0, 45.0, 0.0];
 
-/// VRChat reporting `pose`, settled.
+/// VRChat reports `pose`, and the camera settles.
 pub(super) fn settle(cam: &mut Camera) {
     cam.handle(timer(SETTLE));
 }
@@ -316,7 +317,7 @@ pub(super) fn curved(s: [f32; 7], curve: Curve) -> Step {
     with_curve(lin(s), curve)
 }
 
-/// The sliders of the editor as last published whose ids `named` has.
+/// The sliders in the last published editor whose ids are in `named`.
 pub(super) fn sliders_shown(cam: &Camera, named: &[&str]) -> Vec<String> {
     let mut ids = Vec::new();
     cam.shown_editor
@@ -357,12 +358,13 @@ pub(super) fn write(field: &str, value: f64) -> Event {
     }
 }
 
-/// The out of the optics' rest ending, as its timer does with no clock.
+/// The commands sent when the optics can be sent again, while the clock isn't
+/// running.
 pub(super) fn rests_end(cam: &mut Camera) -> Vec<Command> {
     cam.handle(timer(REST))
 }
 
-/// Every value of `addr` sent while the plays run, and once they end.
+/// Every value sent to `addr` while the plays run and right after they end.
 pub(super) fn sent_while_playing(cam: &mut Camera, addr: &str) -> Vec<f32> {
     let mut values = Vec::new();
     for _ in 1..10_000 {
@@ -370,13 +372,13 @@ pub(super) fn sent_while_playing(cam: &mut Camera, addr: &str) -> Vec<f32> {
             break;
         }
         let out = cam.handle(timer(PLAY));
-        values.extend(sent(&out, addr).and_then(|a| arg_f32(&a[0])));
+        values.extend(sent(&out, addr).and_then(|a| a[0].as_f32()));
     }
-    values.extend(sent(&rests_end(cam), addr).and_then(|a| arg_f32(&a[0])));
+    values.extend(sent(&rests_end(cam), addr).and_then(|a| a[0].as_f32()));
     values
 }
 
-/// What `event` sends, the tick's settings with it.
+/// The commands sent for `event`, and the settings of the next tick.
 pub(super) fn with_send(cam: &mut Camera, event: Event) -> Vec<Command> {
     let mut out = cam.handle(event);
     out.extend(cam.handle(timer(SEND_SETTINGS)));

@@ -1,26 +1,31 @@
-//! The boundary between the vrc-WiredExpressions client and an extension.
+//! The Rust SDK for vrc-WiredExpressions extensions.
 //!
-//! An extension is a pure state machine: the client feeds it [`Event`]s and
-//! carries out the [`Command`]s it returns. The client owns every socket,
-//! timer, secret and file; an extension never blocks. Every type here
-//! crosses the boundary serialized.
+//! Start with [`tasks`]: it is the guide, with examples. [`Manifest`] is what
+//! an extension declares, and [`Node`] what its pages are made of.
 //!
-//! The client holds an extension to its [`Manifest`]: a call or a write
-//! reaches it only after [`Namespace::check_call`] or
-//! [`Namespace::check_write`] passed, and its OSC commands are sent only to
-//! its write prefixes ([`Manifest::writes`]).
+//! Underneath, the client sends an extension [`Event`]s and carries out the
+//! [`Command`]s it returns ([`Extension`]). Both cross as JSON.
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
+mod bluetooth;
 mod command;
+mod device;
 mod event;
 mod log;
 mod manifest;
 mod net;
 mod node;
 mod osc;
+pub mod tasks;
 mod validate;
 mod value;
 
+pub use bluetooth::*;
 pub use command::*;
+pub use device::*;
 pub use event::*;
 pub use log::*;
 pub use manifest::*;
@@ -30,8 +35,17 @@ pub use osc::*;
 pub use validate::*;
 pub use value::*;
 
-/// Whether Windows reserves `name` for a device in any case, whatever
-/// extension follows it (`con`, `nul.txt`'s `nul`, `com1`).
+/// Everything an extension written with [`tasks`] uses:
+/// `use vrc_we_sdk::prelude::*;`
+pub mod prelude {
+    pub use std::time::Duration;
+
+    pub use crate::tasks::*;
+    pub use crate::*;
+}
+
+/// Whether Windows reserves `name` for a device (`con`, `nul`, `com1`), in
+/// upper or lower case. Pass a file name without its extension.
 pub fn is_device_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     let numbered = (upper.starts_with("COM") || upper.starts_with("LPT"))
@@ -40,45 +54,72 @@ pub fn is_device_name(name: &str) -> bool {
     numbered || ["CON", "PRN", "AUX", "NUL"].contains(&upper.as_str())
 }
 
-/// An extension: a pure state machine.
+/// The interface between the client and an extension.
+///
+/// Most extensions implement [`App`](tasks::App) instead, which builds on
+/// this. Implement `Extension` directly for one that reacts to a clock or to
+/// OSC messages and rarely waits for an answer.
 pub trait Extension {
+    /// What the extension is and what it may use.
     fn manifest(&self) -> Manifest;
-    /// One event in; the commands it causes out, in order.
+    /// Handles one event and returns the commands to carry out, in order.
     fn handle(&mut self, event: Event) -> Vec<Command>;
 }
 
-/// The boundary version this SDK speaks, which a module built against it
-/// reports. An event, a command, a variant or a field a module built
-/// earlier would not read bumps it. So does a manifest field: an older client
-/// would store the manifest without it, then refuse its own record once
-/// updated, since a load compares the two.
-pub const BOUNDARY_VERSION: u32 = 9;
+/// The version of the interface this SDK builds for. A client older than this
+/// refuses the extension.
+///
+/// It goes up when an older client or an older extension couldn't read
+/// something new: an event, a command, a variant, or any manifest field.
+pub const BOUNDARY_VERSION: u32 = 10;
 
-/// The oldest boundary version the client loads. It rises only to drop
-/// support.
+/// The oldest version the client still runs.
 pub const MIN_BOUNDARY: u32 = 8;
 
-/// Makes `$ext` (an [`Extension`] and `Default`) the module's extension
-/// when built for `wasm32`: writes the exports the client calls.
+/// Exports `$ext` as the extension. It must implement [`Extension`] and
+/// `Default`; for an [`App`](tasks::App), pass `Tasks<MyApp>`.
 ///
-/// | Export | Signature | Contract |
+/// It writes these exports when building for `wasm32`:
+///
+/// | Export | Signature | |
 /// |---|---|---|
-/// | `vrcwe_version` | `() -> u32` | [`BOUNDARY_VERSION`] |
-/// | `vrcwe_alloc` | `(len) -> ptr` | a buffer for the next input |
-/// | `vrcwe_manifest` | `() -> u64` | the [`Manifest`] |
-/// | `vrcwe_handle` | `(ptr, len) -> u64` | one [`Event`] in, its `Vec<Command>` out |
+/// | `vrcwe_version` | `() -> u32` | returns [`BOUNDARY_VERSION`] |
+/// | `vrcwe_alloc` | `(len) -> ptr` | allocates a buffer for the next event |
+/// | `vrcwe_manifest` | `() -> u64` | returns the [`Manifest`] |
+/// | `vrcwe_handle` | `(ptr, len) -> u64` | takes an [`Event`], returns a `Vec<Command>` |
+/// | `vrcwe_panic` | `() -> u64` | returns the message of a panic, as text, after one |
 ///
-/// Everything crosses as JSON. A `u64` is `ptr << 32 | len` of a reply
-/// that stays valid until the module's next call. The buffer passed to
-/// `vrcwe_handle` is one `vrcwe_alloc` returned; the call frees it.
+/// Values are JSON. A returned `u64` is `ptr << 32 | len` and stays valid
+/// until the next call. `vrcwe_handle` frees the buffer it is given.
+///
+/// It also adds a test: `cargo test` fails if the client would refuse the
+/// manifest, and says why.
 #[macro_export]
 macro_rules! export {
     ($ext:ty) => {
+        #[cfg(test)]
+        mod vrcwe_manifest {
+            use super::*;
+
+            #[test]
+            fn the_client_accepts_the_manifest() {
+                let extension = <$ext as ::core::default::Default>::default();
+                if let Err(why) = $crate::Extension::manifest(&extension).validate() {
+                    panic!("{why}");
+                }
+            }
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        const _: ::core::marker::PhantomData<$ext> = ::core::marker::PhantomData;
+
         #[cfg(target_arch = "wasm32")]
         const _: () = {
             ::std::thread_local! {
-                static EXTENSION: ::std::cell::RefCell<$ext> =
-                    ::std::cell::RefCell::new(<$ext as ::core::default::Default>::default());
+                static EXTENSION: ::std::cell::RefCell<$ext> = {
+                    $crate::__export::keep_panics();
+                    ::std::cell::RefCell::new(<$ext as ::core::default::Default>::default())
+                };
             }
 
             #[no_mangle]
@@ -103,6 +144,11 @@ macro_rules! export {
                 EXTENSION
                     .with(|e| unsafe { $crate::__export::handle(&mut *e.borrow_mut(), ptr, len) })
             }
+
+            #[no_mangle]
+            pub extern "C" fn vrcwe_panic() -> u64 {
+                $crate::__export::panicked()
+            }
         };
     };
 }
@@ -117,15 +163,35 @@ pub mod __export {
 
     thread_local! {
         static REPLY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        /// The message of the last panic.
+        static PANIC: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// Keeps `bytes` until the next reply; `ptr << 32 | len`.
+    /// Where `bytes` are: `ptr << 32 | len`.
+    fn packed(bytes: &[u8]) -> u64 {
+        ((bytes.as_ptr() as usize as u64) << 32) | bytes.len() as u64
+    }
+
+    /// Keeps `bytes` until the next reply.
     fn reply(bytes: Vec<u8>) -> u64 {
         REPLY.with(|r| {
             let mut r = r.borrow_mut();
             *r = bytes;
-            ((r.as_ptr() as usize as u64) << 32) | r.len() as u64
+            packed(&r)
         })
+    }
+
+    /// Keeps the message of a panic, for the client to read once it trapped.
+    pub fn keep_panics() {
+        std::panic::set_hook(Box::new(|info| {
+            let mut text = info.to_string();
+            text.truncate(super::cut_to(&text, super::LOG_TEXT_MAX).len());
+            PANIC.with(|p| p.replace(text.into_bytes()));
+        }));
+    }
+
+    pub fn panicked() -> u64 {
+        PANIC.with(|p| packed(&p.borrow()))
     }
 
     pub fn alloc(len: u32) -> u32 {
@@ -263,6 +329,7 @@ mod tests {
             }],
             secrets: vec!["token".into()],
             notifies: false,
+            bluetooth: Vec::new(),
             network: Vec::new(),
             log_prefixes: Vec::new(),
             icons: Vec::new(),
@@ -338,12 +405,9 @@ mod tests {
 
     #[test]
     fn a_status_crosses_serialized_and_a_view_holds_it_to_a_label() {
-        let status = Status {
-            tone: Tone::Waiting,
-            label: "Waiting".into(),
-            icon: Some("logo".into()),
-            page: Some("main".into()),
-        };
+        let status = Status::new(Tone::Waiting, "Waiting")
+            .icon("logo")
+            .page("main");
         let command = Command::Status(Some(status.clone()));
         let text = serde_json::to_string(&command).unwrap();
         assert_eq!(serde_json::from_str::<Command>(&text).unwrap(), command);
@@ -375,6 +439,115 @@ mod tests {
             ..Terms::default()
         });
         assert!(matches!(m.validate(), Err(ManifestError::BadTerms(_))));
+    }
+
+    #[test]
+    fn what_a_person_agrees_to_reads_as_it_is() {
+        for hidden in [
+            '\u{202e}',
+            '\u{2066}',
+            '\u{200b}',
+            '\u{2028}',
+            '\u{e0041}',
+            '\n',
+        ] {
+            let mut m = manifest(ns());
+            m.description = format!("Reads no {hidden}messages");
+            assert!(m.validate().is_err(), "{hidden:?} in a description");
+            let mut m = manifest(ns());
+            m.author = format!("so{hidden}meone");
+            assert!(m.validate().is_err(), "{hidden:?} in a name");
+        }
+        let mut m = manifest(ns());
+        let terms = |inline: &str| Terms {
+            label: "Terms".into(),
+            inline: inline.into(),
+            ..Terms::default()
+        };
+        m.terms = Some(terms("One.\n\tTwo."));
+        assert_eq!(m.validate(), Ok(()));
+        m.terms = Some(terms("Data is \u{202e}tpek"));
+        assert!(matches!(m.validate(), Err(ManifestError::BadTerms(_))));
+        m.terms = None;
+        m.description = "Emoji 👩‍🚀, accents é and 日本語 stay".into();
+        assert_eq!(m.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_bluetooth_grant_names_services_it_may_use_and_is_told_apart_by_what_it_finds() {
+        let service = |s: &str| BtFind::Service(s.into());
+        let grant = |find: BtFind, services: &[&str]| BtGrant {
+            find,
+            services: services.iter().map(|s| (*s).into()).collect(),
+        };
+        let with = |grants: Vec<BtGrant>| {
+            let mut m = manifest(ns());
+            m.bluetooth = grants;
+            m.validate()
+        };
+        let heart = || grant(service("180D"), &["180f"]);
+        assert_eq!(with(vec![heart()]), Ok(()));
+        assert!(heart().names("0000180d-0000-1000-8000-00805f9b34fb"));
+        assert!(!heart().names("180a") && !heart().names("nonsense"));
+        let named = |name: &str, services| grant(BtFind::Name(name.into()), services);
+        assert_eq!(with(vec![named("LVS-", &["180f"])]), Ok(()));
+        for refused in [
+            grant(service("1812"), &[]),
+            grant(service("180d"), &["00001812-0000-1000-8000-00805F9B34FB"]),
+            grant(service("180d"), &["fffd"]),
+            grant(service("heart"), &[]),
+            named("LVS-", &[]),
+            named("", &["180f"]),
+            named("a\u{202e}b", &["180f"]),
+        ] {
+            let shown = format!("{refused:?}");
+            assert_eq!(
+                with(vec![refused]),
+                Err(ManifestError::BadBtGrant(0)),
+                "{shown}"
+            );
+        }
+        assert_eq!(
+            with(vec![heart(), heart()]),
+            Err(ManifestError::BadBtGrant(1))
+        );
+    }
+
+    #[test]
+    fn a_grant_without_self_signed_reads_and_writes_as_it_did_before_the_field() {
+        let old = r#"{"what":"Connect","proto":"Tcp","to":"Any","ports":{"from":443,"to":443}}"#;
+        let mut grant: NetGrant = serde_json::from_str(old).unwrap();
+        assert!(!grant.self_signed);
+        assert_eq!(serde_json::to_string(&grant).unwrap(), old);
+        grant.self_signed = true;
+        assert!(grant.check().is_ok());
+        grant.proto = Proto::Udp;
+        assert!(
+            !grant.check().is_ok(),
+            "only a TCP connection has a certificate"
+        );
+    }
+
+    #[test]
+    fn a_device_grant_names_a_service_of_its_own_transport() {
+        let device = |what, proto, service: &str| NetGrant {
+            what,
+            proto,
+            to: NetTo::Device(service.into()),
+            ports: Ports::one(80),
+            self_signed: false,
+        };
+        let (connect, listen) = (NetWhat::Connect, NetWhat::Listen);
+        assert!(device(connect, Proto::Tcp, "_hue._tcp").check().is_ok());
+        assert!(device(connect, Proto::Udp, "_osc._udp").check().is_ok());
+        assert!(!device(connect, Proto::Udp, "_hue._tcp").check().is_ok());
+        assert!(!device(listen, Proto::Tcp, "_hue._tcp").check().is_ok());
+        for service in ["hue._tcp", "_hue", "_hue._tcp.local", "_._tcp", "_a b._tcp"] {
+            assert!(
+                !device(connect, Proto::Tcp, service).check().is_ok(),
+                "{service}"
+            );
+        }
     }
 
     #[test]
@@ -417,20 +590,20 @@ mod tests {
         n.name = "Probe".into();
         assert!(matches!(
             manifest(n).validate(),
-            Err(ManifestError::BadName(_))
+            Err(ManifestError::BadName { .. })
         ));
         let mut n = ns();
         n.fields[0].name = "two words".into();
         assert!(matches!(
             manifest(n).validate(),
-            Err(ManifestError::BadName(_))
+            Err(ManifestError::BadName { .. })
         ));
         let mut m = manifest(ns());
         m.name = "pro-be".into();
-        assert!(matches!(m.validate(), Err(ManifestError::BadName(_))));
+        assert!(matches!(m.validate(), Err(ManifestError::BadName { .. })));
         let mut m = manifest(ns());
         m.author = " ".into();
-        assert!(matches!(m.validate(), Err(ManifestError::BadName(_))));
+        assert!(matches!(m.validate(), Err(ManifestError::BadName { .. })));
     }
 
     #[test]
@@ -662,11 +835,11 @@ mod tests {
         let n = ns();
         assert_eq!(
             n.check_published("level", Value::Number(5.0)),
-            Some(Value::Number(1.0))
+            Ok(Value::Number(1.0))
         );
-        assert_eq!(n.check_published("level", Value::Text("x".into())), None);
-        assert_eq!(n.check_published("level", Value::None), Some(Value::None));
-        assert_eq!(n.check_published("nope", Value::Number(0.0)), None);
+        assert!(n.check_published("level", Value::Text("x".into())).is_err());
+        assert_eq!(n.check_published("level", Value::None), Ok(Value::None));
+        assert!(n.check_published("nope", Value::Number(0.0)).is_err());
         assert_eq!(n.check_reply("nudge", Value::Number(1.0)), None);
         assert_eq!(n.check_reply("nudge", Value::None), Some(Value::None));
     }
@@ -709,10 +882,10 @@ mod tests {
         let n = ns();
         assert_eq!(
             n.check_signal("bumped", Value::Number(2.0)),
-            Some(Value::Number(2.0))
+            Ok(Value::Number(2.0))
         );
-        assert_eq!(n.check_signal("bumped", Value::Text("x".into())), None);
-        assert_eq!(n.check_signal("seen", Value::Number(2.0)), None);
+        assert!(n.check_signal("bumped", Value::Text("x".into())).is_err());
+        assert!(n.check_signal("seen", Value::Number(2.0)).is_err());
     }
 
     #[test]
@@ -741,6 +914,7 @@ mod tests {
             proto: Proto::Tcp,
             to,
             ports: Ports { from, to: upto },
+            self_signed: false,
         };
         let domain = |name: &str| NetTo::Domain {
             name: name.into(),
@@ -781,7 +955,11 @@ mod tests {
         {
             let mut m = manifest(ns());
             m.network = vec![bad];
-            assert_eq!(m.validate(), Err(ManifestError::BadNetGrant(0)), "{i}");
+            let refused = m.validate();
+            assert!(
+                matches!(refused, Err(ManifestError::BadNetGrant { at: 0, .. })),
+                "{i}"
+            );
         }
         for broad in [
             grant(NetWhat::Connect, NetTo::Any, 80, 80),
@@ -1133,14 +1311,10 @@ mod tests {
     }
 
     #[test]
-    fn prefixes_never_reach_avatar_addresses_or_the_root() {
+    fn an_osc_address_is_literal_and_whole() {
         for bad in [
-            "/",
+            "",
             "//",
-            "/avatar/",
-            "/avatar/parameters/",
-            "/Avatar/",
-            "/probe",
             "probe/",
             "/a//b/",
             "/*/",
@@ -1272,7 +1446,7 @@ mod tests {
         assert_eq!(m.validate(), Err(ManifestError::Duplicate("main".into())));
         let mut m = manifest(ns());
         m.pages[0].id = "two words".into();
-        assert!(matches!(m.validate(), Err(ManifestError::BadName(_))));
+        assert!(matches!(m.validate(), Err(ManifestError::BadName { .. })));
         assert!(manifest(ns()).has_page("main"));
     }
 
@@ -1280,18 +1454,58 @@ mod tests {
     fn players_need_the_game_grant() {
         let mut m = manifest(ns());
         m.players = true;
-        assert_eq!(m.validate(), Err(ManifestError::BadDetail("players")));
+        assert_eq!(m.validate(), Err(ManifestError::PlayersWithoutGame));
         m.game = true;
         assert_eq!(m.validate(), Ok(()));
     }
 
     #[test]
-    fn prefixes_match_whole_segments() {
-        let m = manifest(ns());
+    fn an_osc_address_covers_what_is_under_it_or_itself_alone() {
+        let mut m = manifest(ns());
         assert!(m.reads("/probe/value"));
         assert!(!m.reads("/prober/value"));
         assert!(m.writes("/probe/value"));
         assert!(!m.writes("/avatar/parameters/value"));
+        m.osc_write = vec!["/avatar/parameters/value".into()];
+        assert!(m.writes("/avatar/parameters/value"));
+        assert!(
+            !m.writes("/avatar/parameters/value2") && !m.writes("/avatar/parameters/value/x"),
+            "an address without the last slash is that one alone"
+        );
+        m.osc_write = vec!["/".into()];
+        assert_eq!(m.validate(), Ok(()));
+        assert!(m.writes("/input/Jump"), "a slash alone is every address");
+    }
+
+    #[test]
+    fn a_command_the_client_refuses_says_why() {
+        let m = manifest(ns());
+        let refused = |command: Command| command.check(&m).unwrap_err().to_string();
+        let field = |name: &str, value: Value| Command::Field {
+            name: name.into(),
+            value,
+        };
+        assert_eq!(field("level", 0.5.into()).check(&m), Ok(()));
+        assert_eq!(refused(field("levle", 0.5.into())), "no field \"levle\"");
+        assert_eq!(
+            refused(field("level", "high".into())),
+            "\"level\" takes Number, not Text"
+        );
+        assert_eq!(
+            refused(Command::Osc(OscMessage::new("/input/Jump", true))),
+            "the manifest's `osc_write` doesn't cover \"/input/Jump\""
+        );
+        assert_eq!(
+            refused(Command::Page {
+                page: "mian".into(),
+                view: col!["x"].into(),
+            }),
+            "the manifest's `pages` has no \"mian\""
+        );
+        assert_eq!(
+            refused(Command::Status(None)),
+            "the manifest doesn't set `status`"
+        );
     }
 
     #[test]
@@ -1418,7 +1632,7 @@ mod tests {
             name: "paint".into(),
             params: vec![
                 Param {
-                    name: "colour".into(),
+                    name: "color".into(),
                     shape: Shape::Text { max: 8 },
                     options: None,
                     optional: true,
@@ -1487,7 +1701,11 @@ mod tests {
         m.secrets.push("token".into());
         assert_eq!(m.validate(), Err(ManifestError::Duplicate("token".into())));
         m.secrets = vec!["../token".into()];
-        assert_eq!(m.validate(), Err(ManifestError::BadName("../token".into())));
+        let refused = m.validate().unwrap_err().to_string();
+        assert!(
+            refused.starts_with("the secret slot \"../token\" isn't valid"),
+            "it says which part and which rule: {refused}"
+        );
         m.secrets = (0..=SECRETS_MAX).map(|i| format!("s{i}")).collect();
         assert_eq!(m.validate(), Err(ManifestError::TooManySecrets));
         let mut json = serde_json::to_value(manifest(ns())).unwrap();

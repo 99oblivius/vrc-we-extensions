@@ -1,5 +1,5 @@
-//! The icons the camera's views show, drawn by the client in its theme's
-//! colour: each a 16 × 16 SVG of plain shapes.
+//! The icons of the camera's views. Each is a 16 × 16 SVG of plain shapes,
+//! which the client draws in the theme's color.
 
 use vrc_we_sdk::Icon;
 
@@ -150,7 +150,7 @@ const SHAPES: [(&str, &str); 38] = [
     ),
 ];
 
-/// The icons its manifest packages.
+/// The icons for the manifest.
 pub(crate) fn icons() -> Vec<Icon> {
     SHAPES
         .iter()

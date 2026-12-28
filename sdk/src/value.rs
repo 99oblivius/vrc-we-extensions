@@ -1,26 +1,88 @@
-//! What a value is: the Wex types a field, a parameter or a result carries,
-//! their shapes and the limits a shape is held to.
+//! Values, and the shapes that describe them.
 
 use crate::*;
 
 use serde::{Deserialize, Serialize};
 
-/// A Wex value.
+/// A value in a script.
+///
+/// It converts from `bool`, numbers, text, a `Vec` of any of these, and an
+/// `Option`, whose `None` becomes [`Value::None`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Value {
-    /// No value: what an omitted optional argument, a field never
-    /// published, or a read that found nothing arrives as.
+    /// An optional argument that was left out, a field that was never set, or
+    /// nothing found.
     None,
     Bool(bool),
     Number(f64),
     Text(String),
     List(Vec<Value>),
-    /// Keys in the order they were first set, each with its value. None is
-    /// the absence: an entry holding it is left out where it is delivered.
+    /// In insertion order. Entries that hold none are dropped.
     Map(Vec<(String, Value)>),
 }
 
-/// The Wex type of a field, a parameter or a result.
+impl From<bool> for Value {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<f64> for Value {
+    fn from(value: f64) -> Self {
+        Self::Number(value)
+    }
+}
+
+impl From<f32> for Value {
+    fn from(value: f32) -> Self {
+        Self::Number(value.into())
+    }
+}
+
+impl From<i32> for Value {
+    fn from(value: i32) -> Self {
+        Self::Number(value.into())
+    }
+}
+
+impl From<u32> for Value {
+    fn from(value: u32) -> Self {
+        Self::Number(value.into())
+    }
+}
+
+/// Exact up to 2⁵³.
+impl From<usize> for Value {
+    fn from(value: usize) -> Self {
+        Self::Number(value as f64)
+    }
+}
+
+impl<T: Into<Value>> From<Vec<T>> for Value {
+    fn from(items: Vec<T>) -> Self {
+        Self::List(items.into_iter().map(Into::into).collect())
+    }
+}
+
+impl<T: Into<Value>> From<Option<T>> for Value {
+    fn from(value: Option<T>) -> Self {
+        value.map_or(Self::None, Into::into)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(value: &str) -> Self {
+        Self::Text(value.to_owned())
+    }
+}
+
+impl From<String> for Value {
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
+}
+
+/// The type of a [`Value`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Type {
     None,
@@ -32,6 +94,42 @@ pub enum Type {
 }
 
 impl Value {
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(on) => Some(*on),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    pub fn as_list(&self) -> Option<&[Value]> {
+        match self {
+            Value::List(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    /// The value under `key` in a map.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        match self {
+            Value::Map(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
     pub fn ty(&self) -> Type {
         match self {
             Value::None => Type::None,
@@ -44,53 +142,74 @@ impl Value {
     }
 }
 
-/// What a field, a parameter or a result holds. The client checks every
-/// value against it, nested ones included, and clamps numbers to their
-/// ranges. A manifest's shapes stay within [`TEXT_MAX`], [`LIST_MAX`],
-/// [`DEPTH_MAX`] and [`VALUES_MAX`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// What a field, a parameter or a result can hold. The client checks every
+/// value against it, and clamps numbers to their range.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum Shape {
-    /// No value: a method's result when it returns nothing, or a signal's
-    /// payload when it carries none. A field or a parameter never has this
-    /// shape; an optional argument left out arrives as [`Value::None`].
+    /// No value, for a method that returns nothing or a signal that carries
+    /// nothing. Fields and parameters can't use it.
+    #[default]
     None,
     Bool,
     Number(Option<Range>),
-    /// At most `max` bytes of UTF-8.
+    /// Up to `max` bytes of UTF-8.
     Text {
         max: usize,
     },
-    /// At most `max` items, each `item`.
+    /// Up to `max` items of the same shape.
     List {
         item: Box<Shape>,
         max: usize,
     },
-    /// Exactly these items, in order: a Wex list of that length.
+    /// A list with exactly these items.
     Tuple(Vec<Shape>),
-    /// At most `max` keys, each at most [`TEXT_MAX`] bytes and holding a
-    /// `value`.
+    /// Up to `max` keys, with values of the same shape.
     Map {
         value: Box<Shape>,
         max: usize,
     },
-    /// Only these keys, each holding its own shape: a Wex map whose keys
-    /// are named. A key left out holds none.
+    /// A map with these keys only, each with its own shape. A key can be left
+    /// out.
     Record(Vec<(String, Shape)>),
 }
 
-/// The longest text a shape may hold, in bytes.
+/// The longest text, in bytes. Also the longest key of a map.
 pub const TEXT_MAX: usize = 4096;
 
-/// The most items a list or tuple may hold.
+/// The most items in a list or a map.
 pub const LIST_MAX: usize = 1024;
 
-/// The deepest lists and maps may nest: a list of lists, a map of lists.
+/// How deep lists and maps can nest: a list of lists is 2.
 pub const DEPTH_MAX: usize = 2;
 
-/// The most numbers, bools and texts one call or write may carry.
+/// The most numbers, booleans and texts in one value, or in all arguments of
+/// one call.
 pub const VALUES_MAX: usize = 16384;
 
 impl Shape {
+    /// Any number.
+    pub fn number() -> Self {
+        Self::Number(None)
+    }
+
+    /// A number from `min` to `max`, both included.
+    pub fn between(min: f64, max: f64) -> Self {
+        Self::Number(Some(Range::new(min, max)))
+    }
+
+    /// Text of up to `max` bytes.
+    pub fn text(max: usize) -> Self {
+        Self::Text { max }
+    }
+
+    /// A list of up to `max` items.
+    pub fn list(item: Shape, max: usize) -> Self {
+        Self::List {
+            item: Box::new(item),
+            max,
+        }
+    }
+
     pub fn ty(&self) -> Type {
         match self {
             Shape::None => Type::None,
@@ -102,7 +221,7 @@ impl Shape {
         }
     }
 
-    /// Whether a value of it may hold text.
+    /// Whether its values can contain text.
     pub fn holds_text(&self) -> bool {
         match self {
             Shape::Text { .. } => true,
@@ -115,9 +234,7 @@ impl Shape {
         }
     }
 
-    /// The most numbers, bools and texts a value of it carries, a map's keys
-    /// included. A record's keys are its declaration's, as a tuple's places
-    /// are, and count as nothing.
+    /// The most numbers, booleans and texts it can hold, with a map's keys.
     pub(crate) fn leaves(&self) -> usize {
         match self {
             Shape::None => 0,
@@ -129,7 +246,7 @@ impl Shape {
         }
     }
 
-    /// Lists and maps nested inside it, itself included.
+    /// How deep its lists and maps nest.
     pub(crate) fn depth(&self) -> usize {
         match self {
             Shape::List { item, .. } => 1 + item.depth(),
@@ -140,8 +257,8 @@ impl Shape {
         }
     }
 
-    /// Ranges are sound, texts, lists and maps within the ceilings, tuples
-    /// and records not empty, a record's keys distinct.
+    /// Whether it is valid: within the limits, with ordered ranges and unique
+    /// keys, and no empty tuple or record.
     pub(crate) fn sound(&self) -> bool {
         match self {
             Shape::None | Shape::Bool | Shape::Number(None) => true,
@@ -171,17 +288,16 @@ impl Shape {
         }
     }
 
-    /// A reply or a published value as it is delivered: none, or `value`
-    /// as [`Shape::check`] delivers it; none when it doesn't fit.
-    pub fn check_result(&self, name: &str, value: Value) -> Option<Value> {
+    /// Checks a value the extension sent, and clamps its numbers. None is
+    /// always allowed. `name` is used in the error.
+    pub fn check_result(&self, name: &str, value: Value) -> Result<Value, CheckError> {
         match value {
-            Value::None => Some(Value::None),
-            value => self.check(name, value).ok(),
+            Value::None => Ok(Value::None),
+            value => self.check(name, value),
         }
     }
 
-    /// `value` as it is delivered: of this shape, numbers finite and
-    /// clamped. `name` is what an error calls it.
+    /// Checks a value and clamps its numbers. `name` is used in the error.
     pub fn check(&self, name: &str, value: Value) -> Result<Value, CheckError> {
         let ty = self.ty();
         if value.ty() != ty {
@@ -261,9 +377,8 @@ impl Shape {
 }
 
 impl Shape {
-    /// A map's entries as they are delivered: each key's value checked
-    /// against the shape `shape_of` gives the key, an entry holding none
-    /// left out.
+    /// Checks each entry of a map against the shape `shape_of` gives for its
+    /// key.
     fn check_entries<'a>(
         name: &str,
         entries: Vec<(String, Value)>,
@@ -281,7 +396,7 @@ impl Shape {
 }
 
 impl Value {
-    /// Whether it is or holds text, a map's keys included.
+    /// Whether it contains text, including the keys of a map.
     pub fn holds_text(&self) -> bool {
         match self {
             Value::Text(_) => true,
@@ -292,7 +407,7 @@ impl Value {
     }
 }
 
-/// An inclusive range a number is clamped to.
+/// A range of numbers, both ends included.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Range {
     pub min: f64,

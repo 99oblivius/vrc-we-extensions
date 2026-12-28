@@ -1,45 +1,47 @@
 # camera
 
-VRChat's user camera as `@CAMERA`. Pose, moves and turns, tracks and positions, the camera's own settings, a right-panel page and an editor modal.
+Moves VRChat's user camera, plays camera tracks and changes its settings.
 
-It is the large worked example: everything an extension can declare except secrets, network and log reading. It drives `/usercamera/*` of the client that runs a call. Unpiped, that is the author's VRChat. `@CAMERA.|Amy|` drives Amy's.
-
-## What it declares
-
-| Part | What |
-|---|---|
-| namespace | `@CAMERA`: fields `x`, `y`, `z`, `pitch`, `yaw`, `roll`, `mode`, the settings sliders and toggles, the methods below, and one signal, `play_ended` |
-| OSC | reads and writes `/usercamera/` only |
-| page | `camera`: modes, photos, and the tracks and positions to play and fly to |
-| modal | the advanced camera: the track library, a 3D view, tabs for keys, flying and the lens, and a timeline of keys and ramps |
-| actions | 12, from Capture and Play track to the four moves and turns |
-| conditions | one, on `mode` |
-| store | its library of tracks and positions, as JSON: an index, and each track's steps under its own key |
-
-## Methods
-
-`move_local`, `move_world`, `turn_local`, `turn_world` (axes, in metres or degrees), `capture`, `capture_delayed`, `close`, `fly_to` (a pose over seconds), `fly_path` (a track), `track(name)` and `position(name)` (library data a script can read), `stop`, `add_key`.
-
-Every method except `track`, `position` and `add_key` is marked for contacts. A controller may fire those on a contact's copy of the camera, with that contact's consent. Nothing here touches VRChat's avatar parameters.
-
-## Files
-
-| File | What lives there |
-|---|---|
-| `lib.rs` | the flow: the `Extension` implementation, the pose stream, OSC in and out, and command routing |
-| `manifest.rs` | what the module declares: the namespace, fields, methods, OSC prefixes, page, actions, condition and icons |
-| `motion.rs` | camera motion: paths, ramps and pace, plays, smoothing, flying |
-| `library.rs` | tracks and positions: their JSON form, naming, the store |
-| `view.rs` | the page and the modal, and what their controls do |
-| `widgets.rs` | the parts the views are built from |
-| `icons.rs` | the packaged SVGs the views draw |
-| `tests.rs` | the behaviour, driven as events and asserted as commands |
-
-## Build and test
-
-```bash
-cargo wasm -p camera     # target/wasm32-unknown-unknown/release/camera.wasm
-cargo test -p camera
+```
+set @CAMERA.mode to 1                              # photo mode
+run @CAMERA.fly_to(@CAMERA.position("Stage"), 3)   # fly there in 3 seconds
+run @CAMERA.capture()
 ```
 
-Install the module from a file in the client's Extensions window, or publish it through a repository's index. The page and the editor are where its surface is exercised by hand.
+There's also an editor for camera tracks with a 3D view and a timeline. You can open it from the extension's page.
+
+## In scripts and mappings
+
+| | |
+|---|---|
+| Position | `x`, `y`, `z` in meters, `pitch`, `yaw`, `roll` in degrees. Set them to move the camera |
+| Mode and settings | `mode`, and a field for each of the camera's sliders and switches, such as `zoom` |
+| Moving | `move_local`, `move_world`, `turn_local`, `turn_world` |
+| Photos | `capture`, `capture_delayed`, `close` |
+| Tracks and positions | `fly_path`, `fly_to`, `stop`, and `track(name)` and `position(name)` to read saved ones |
+| Editing | `add_key` adds the camera's position to the selected track |
+| Signal | `play_ended`, when a track or flight reaches its end |
+
+You'll find examples for all of these in the [docs page](src/docs.md).
+
+Contacts you let control you can use everything except `track`, `position` and `add_key`. In a script, `@CAMERA.|Amy|.capture()` takes a photo with Amy's camera.
+
+The extension only sends and receives OSC under `/usercamera/`.
+
+## Source
+
+Have a look here for examples of pages, modals, OSC, contacts and storage.
+
+| File | Contents |
+|---|---|
+| `lib.rs` | events, OSC and the camera's position |
+| `manifest.rs` | the manifest |
+| `motion.rs` | paths, speed and smoothing |
+| `library.rs` | saved tracks and positions |
+| `view.rs`, `widgets.rs`, `icons.rs` | the page and the editor |
+| `tests.rs`, `tests/` | tests |
+
+```bash
+cargo wasm -p camera
+cargo test -p camera
+```

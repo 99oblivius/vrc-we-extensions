@@ -1,19 +1,11 @@
-//! Twitch's wire: the token check, the Helix calls the extension makes, and
-//! the EventSub frames it reads.
-//!
-//! Everything here is a string or a `serde_json::Value`: the module has no
-//! HTTP client, an async runtime or a clock, so it turns the client's
-//! commands into these bodies and reads what comes back.
+//! Twitch's URLs, requests and messages.
 
 use serde_json::{json, Value};
 
-/// The token check: it names the client the token was issued to (which every
-/// Helix call carries), the account, the scopes, and how long it lasts. No
-/// client id is needed to ask, and it takes the `Bearer` prefix Helix does.
+/// Checks a token. The answer names its account and permissions, and says how
+/// long it lasts.
 pub const VALIDATE_URL: &str = "https://id.twitch.tv/oauth2/validate";
-/// The device authorization endpoint: the one call that starts a sign-in with
-/// no secret and no redirect. Twitch's answer carries the address a person
-/// opens with the code already in it, so nothing is typed.
+/// Starts a sign-in. The answer has a link with the code already in it.
 pub const DEVICE_URL: &str = "https://id.twitch.tv/oauth2/device";
 pub const TOKEN_URL: &str = "https://id.twitch.tv/oauth2/token";
 pub const SUBSCRIPTIONS_URL: &str = "https://api.twitch.tv/helix/eventsub/subscriptions";
@@ -26,23 +18,25 @@ pub const COMMERCIAL_URL: &str = "https://api.twitch.tv/helix/channels/commercia
 pub const POLLS_URL: &str = "https://api.twitch.tv/helix/polls";
 pub const STREAMS_URL: &str = "https://api.twitch.tv/helix/streams";
 
-/// The clip's length: Twitch's default, 30 s of the 90 s it keeps.
+/// The length of a clip. This is Twitch's default.
 pub const CLIP_SECONDS: f32 = 30.0;
 
-/// The longest clip title or marker description Twitch takes.
+/// The longest title of a stream or a clip, or description of a marker, in
+/// characters.
 pub const TITLE_MAX: usize = 140;
 
-/// One WebSocket, with a keepalive the client can hold a watchdog against:
-/// Twitch sends one at least this often, and a longer gap means the socket is
-/// dead whatever it still looks like.
+/// The longest title of a poll, and of one of its choices, in characters.
+pub const POLL_TITLE_MAX: usize = 60;
+pub const CHOICE_MAX: usize = 25;
+
+/// The EventSub WebSocket. Twitch sends something at least every 30 seconds.
 pub const WS_URL: &str = "wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=30";
 
-/// The longest chat message Twitch takes.
+/// The longest chat message or announcement, in characters.
 pub const CHAT_MAX: usize = 500;
 
-/// What the extension asks for: one scope each, so a token that carries them
-/// costs nothing per subscription (Twitch charges 2 for an event whose scope
-/// the token lacks, and the budget is 10).
+/// The kinds of event. Each needs one permission. With it, subscriptions are
+/// free. Without it, each costs 2 of a budget of 10.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
     Redeems,
@@ -56,7 +50,7 @@ pub enum Group {
     Poll,
 }
 
-/// Every group, in the order the page lists them.
+/// Every group, in the order of the page.
 pub const GROUPS: [Group; 9] = [
     Group::Redeems,
     Group::Chat,
@@ -70,8 +64,7 @@ pub const GROUPS: [Group; 9] = [
 ];
 
 impl Group {
-    /// The signals its events are sent under; a group whose events differ in
-    /// kind has one each, so a mapping names the thing it cares about.
+    /// The signals its events are sent as.
     pub fn signals(self) -> &'static [&'static str] {
         match self {
             Self::Redeems => &["redeemed"],
@@ -86,7 +79,7 @@ impl Group {
         }
     }
 
-    /// The scope the token must carry for its subscriptions to cost nothing.
+    /// The permission it needs.
     pub fn scope(self) -> Option<&'static str> {
         match self {
             Self::Redeems => Some("channel:read:redemptions"),
@@ -96,14 +89,14 @@ impl Group {
             Self::Raid => None,
             Self::Hype => Some("channel:read:hype_train"),
             Self::Follow => Some("moderator:read:followers"),
-            // No scope: a stream's own going live and offline are public.
+            // Anyone can see when a stream goes live.
             Self::Live => None,
             Self::Poll => Some("channel:read:polls"),
         }
     }
 
-    /// The subscriptions a token for `user` creates for this group: type,
-    /// version, and the condition that names the channel.
+    /// The EventSub subscriptions it needs for `user`: type, version and
+    /// condition.
     pub fn subscriptions(self, user: &str) -> Vec<(&'static str, u32, Value)> {
         let broadcaster = json!({ "broadcaster_user_id": user });
         match self {
@@ -129,8 +122,8 @@ impl Group {
                 ("channel.hype_train.progress", 2, broadcaster.clone()),
                 ("channel.hype_train.end", 2, broadcaster),
             ],
-            // v2 wants both ids, and both are this user's when the person
-            // streams from the account that authorized.
+            // Twitch wants the channel and a moderator. The channel's owner
+            // is both.
             Self::Follow => vec![(
                 "channel.follow",
                 2,
@@ -149,9 +142,8 @@ impl Group {
     }
 }
 
-/// A user token as Twitch hands it out. A renewal answers with a new refresh
-/// token as well as the access one; the field is optional so a token answer
-/// that rotates nothing leaves the held refresh token in place.
+/// A user token. `refresh` is `None` if Twitch didn't send a new one, and the
+/// old one stays valid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
     pub access: String,
@@ -160,39 +152,35 @@ pub struct Token {
     pub scopes: Vec<String>,
 }
 
-/// What the token is, from `/oauth2/validate`: the account, the client it was
-/// issued to (every Helix call names that id), and what it may do.
+/// What a token is for.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Identity {
     pub id: String,
     pub login: String,
     pub client_id: String,
     pub scopes: Vec<String>,
-    /// How long the token that answered has left, from the check: the page
-    /// arms its renewal from this, so a session that runs for weeks renews
-    /// before anything is refused.
+    /// How long the token still lasts.
     pub expires_ms: u64,
 }
 
-/// What `POST /oauth2/device` answers.
+/// A sign-in that waits for approval.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceCode {
-    /// The code this build polls with; the person never sees it.
+    /// The code to ask Twitch with. People don't see it.
     pub code: String,
-    /// Where the person approves: Twitch puts the user code in this URL.
+    /// Where to approve it.
     pub link: String,
-    /// How often it may ask, and how long the whole thing is good for.
+    /// How often Twitch allows asking.
     pub interval_ms: u32,
     pub expires_ms: u32,
 }
 
-/// `POST /oauth2/device`'s form body: the client this build belongs to, and
-/// every scope it may ever need.
+/// The body that starts a sign-in.
 pub fn device_body(client_id: &str, scopes: &str) -> String {
     form(&[("client_id", client_id), ("scopes", scopes)])
 }
 
-/// `POST /oauth2/token`'s form body while waiting: RFC 8628's device grant.
+/// The body that asks whether a sign-in was approved.
 pub fn device_token_body(client_id: &str, scopes: &str, device_code: &str) -> String {
     form(&[
         ("client_id", client_id),
@@ -202,36 +190,21 @@ pub fn device_token_body(client_id: &str, scopes: &str, device_code: &str) -> St
     ])
 }
 
-/// The device authorization answer, or why it isn't one.
+/// Reads the answer that starts a sign-in.
 pub fn parse_device(body: &Value) -> Result<DeviceCode, String> {
-    let text = |key: &str| {
-        body.get(key)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| format!("{key} missing"))
+    let ms = |key: &str, default: u64| {
+        let seconds = body[key].as_u64().unwrap_or(default);
+        u32::try_from(seconds.saturating_mul(1000)).unwrap_or(u32::MAX)
     };
     Ok(DeviceCode {
-        code: text("device_code")?,
-        link: text("verification_uri")?,
-        interval_ms: u32::try_from(
-            body.get("interval")
-                .and_then(Value::as_u64)
-                .unwrap_or(5)
-                .saturating_mul(1000),
-        )
-        .unwrap_or(u32::MAX),
-        expires_ms: u32::try_from(
-            body.get("expires_in")
-                .and_then(Value::as_u64)
-                .unwrap_or(1800)
-                .saturating_mul(1000),
-        )
-        .unwrap_or(u32::MAX),
+        code: required(body, "device_code")?,
+        link: required(body, "verification_uri")?,
+        interval_ms: ms("interval", 5),
+        expires_ms: ms("expires_in", 1800),
     })
 }
 
-/// `POST /oauth2/token`'s form body to renew a token. A public client needs
-/// no secret, which is why the module can do this at all.
+/// The body that renews a token. A public client needs no secret.
 pub fn refresh_body(client_id: &str, refresh: &str) -> String {
     form(&[
         ("client_id", client_id),
@@ -240,25 +213,23 @@ pub fn refresh_body(client_id: &str, refresh: &str) -> String {
     ])
 }
 
-/// `GET /helix/streams` for one broadcaster.
+/// Asks whether a channel is live.
 pub fn streams_url(broadcaster: &str) -> String {
     format!("{STREAMS_URL}?user_id={}", encode(broadcaster))
 }
 
-/// Whether `GET /helix/streams` found the stream: it lists only live ones.
+/// Whether the channel is live. Twitch lists live streams only.
 pub fn parse_stream_live(body: &Value) -> bool {
     body.get("data")
         .and_then(Value::as_array)
         .is_some_and(|streams| !streams.is_empty())
 }
 
-/// `PATCH /helix/channels` for one broadcaster.
+/// Changes a channel's details.
 pub fn channel_url(broadcaster: &str) -> String {
     format!("{CHANNELS_URL}?broadcaster_id={}", encode(broadcaster))
 }
 
-/// `POST /helix/chat/announcements`'s body: the token's user speaks in their
-/// own chat.
 pub fn announce_body(broadcaster: &str, moderator: &str, message: &str) -> String {
     json!({
         "broadcaster_id": broadcaster,
@@ -268,25 +239,15 @@ pub fn announce_body(broadcaster: &str, moderator: &str, message: &str) -> Strin
     .to_string()
 }
 
-/// `PATCH /helix/channels`'s body.
-pub fn channel_body(title: Option<&str>, game: Option<&str>) -> String {
-    let mut body = json!({});
-    if let Some(title) = title {
-        body["title"] = json!(title);
-    }
-    if let Some(game) = game {
-        body["game_id"] = json!(game);
-    }
-    body.to_string()
+pub fn title_body(title: &str) -> String {
+    json!({ "title": title }).to_string()
 }
 
-/// `POST /helix/channels/commercial`'s body.
 pub fn commercial_body(broadcaster: &str, seconds: u64) -> String {
     json!({ "broadcaster_id": broadcaster, "length": seconds }).to_string()
 }
 
-/// `POST /helix/polls`'s body.
-pub fn poll_body(broadcaster: &str, title: &str, choices: &[String], seconds: u64) -> String {
+pub fn poll_body(broadcaster: &str, title: &str, choices: &[&str], seconds: u64) -> String {
     json!({
         "broadcaster_id": broadcaster,
         "title": title,
@@ -299,7 +260,6 @@ pub fn poll_body(broadcaster: &str, title: &str, choices: &[String], seconds: u6
     .to_string()
 }
 
-/// The JSON `POST /helix/chat/messages` takes.
 pub fn chat_body(broadcaster: &str, sender: &str, message: &str) -> String {
     json!({
         "broadcaster_id": broadcaster,
@@ -309,7 +269,7 @@ pub fn chat_body(broadcaster: &str, sender: &str, message: &str) -> String {
     .to_string()
 }
 
-/// `POST /helix/clips` takes its arguments as query parameters.
+/// Creates a clip. Its arguments go in the URL.
 pub fn clip_url(broadcaster: &str, title: &str) -> String {
     let mut url = format!(
         "{CLIP_URL}?broadcaster_id={}&duration={CLIP_SECONDS}",
@@ -321,7 +281,7 @@ pub fn clip_url(broadcaster: &str, title: &str) -> String {
     url
 }
 
-/// `POST /helix/streams/markers`'s body; `user_id` must be the token's user.
+/// `user` must be the account of the token.
 pub fn marker_body(user: &str, description: &str) -> String {
     let mut body = json!({ "user_id": user });
     if !description.is_empty() {
@@ -330,7 +290,7 @@ pub fn marker_body(user: &str, description: &str) -> String {
     body.to_string()
 }
 
-/// `application/x-www-form-urlencoded`, with every value percent-encoded.
+/// Encodes `pairs` as a form.
 fn form(pairs: &[(&str, &str)]) -> String {
     pairs
         .iter()
@@ -352,102 +312,62 @@ fn encode(s: &str) -> String {
     out
 }
 
-/// A token answer, or why it isn't one. `refresh` is absent when Twitch
-/// renews without rotating it.
+/// The text at `key`, or an error that names it.
+fn required(body: &Value, key: &str) -> Result<String, String> {
+    let text = body[key].as_str().map(str::to_owned);
+    text.ok_or_else(|| format!("{key} missing"))
+}
+
+/// The permissions at `key`.
+fn scopes(body: &Value, key: &str) -> Vec<String> {
+    let scopes = body[key].as_array().into_iter().flatten();
+    scopes
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// How long a token lasts, or an hour if the answer doesn't say.
+fn lasts_ms(body: &Value) -> u64 {
+    let seconds = body["expires_in"].as_u64().unwrap_or(3600);
+    seconds.saturating_mul(1000)
+}
+
+/// Reads a token.
 pub fn parse_token(body: &Value) -> Result<Token, String> {
-    let text = |key: &str| {
-        body.get(key)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| format!("{key} missing"))
-    };
     Ok(Token {
-        access: text("access_token")?,
-        refresh: body
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        expires_ms: body
-            .get("expires_in")
-            .and_then(Value::as_u64)
-            .unwrap_or(3600)
-            * 1000,
-        scopes: body
-            .get("scope")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        access: required(body, "access_token")?,
+        refresh: body["refresh_token"].as_str().map(str::to_owned),
+        expires_ms: lasts_ms(body),
+        scopes: scopes(body, "scope"),
     })
 }
 
-/// What `/oauth2/validate` says, or why it isn't that.
+/// Reads the answer to a token check.
 pub fn parse_validate(body: &Value) -> Result<Identity, String> {
-    let text = |key: &str| {
-        body.get(key)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| format!("{key} missing"))
-    };
     Ok(Identity {
-        id: text("user_id")?,
-        login: text("login")?,
-        client_id: text("client_id")?,
-        expires_ms: body
-            .get("expires_in")
-            .and_then(Value::as_u64)
-            .unwrap_or(3600)
-            * 1000,
-        scopes: body
-            .get("scopes")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        id: required(body, "user_id")?,
+        login: required(body, "login")?,
+        client_id: required(body, "client_id")?,
+        expires_ms: lasts_ms(body),
+        scopes: scopes(body, "scopes"),
     })
 }
 
-/// The text a `chat_body` carries.
-pub fn chat_text(body: &str) -> Option<String> {
-    serde_json::from_str::<Value>(body)
-        .ok()?
-        .get("message")?
-        .as_str()
-        .map(str::to_owned)
-}
-
-/// The id Twitch gave a chat message it sent; none when it dropped it.
+/// The id of the message that was sent, or `None` if Twitch dropped it.
 pub fn parse_sent_chat(body: &Value) -> Option<String> {
-    let sent = body.get("data")?.get(0)?;
-    if !sent
-        .get("is_sent")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    sent.get("message_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    let sent = &body["data"][0];
+    let id = sent["message_id"].as_str().map(str::to_owned);
+    id.filter(|_| sent["is_sent"] == true)
 }
 
-/// Twitch's own message for a refused call, when it gives one.
+/// Twitch's reason for refusing a request.
 pub fn parse_error(body: &Value) -> Option<String> {
-    body.get("message")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| body.get("error").and_then(Value::as_str).map(str::to_owned))
+    let why = body["message"].as_str().or_else(|| body["error"].as_str());
+    why.map(str::to_owned)
 }
 
-/// What an EventSub frame is.
+/// An EventSub message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Frame {
     Welcome {
@@ -470,79 +390,42 @@ pub enum Frame {
     Other(String),
 }
 
-/// Reads one EventSub text frame.
-pub fn parse_frame(text: &str) -> Result<Frame, String> {
-    let frame: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    let kind = frame
-        .get("metadata")
-        .and_then(|m| m.get("message_type"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let payload = frame.get("payload").cloned().unwrap_or(Value::Null);
-    Ok(match kind {
-        "session_welcome" => Frame::Welcome {
-            session: payload
-                .get("session")
-                .and_then(|s| s.get("id"))
-                .and_then(Value::as_str)
-                .ok_or("no session id")?
-                .to_owned(),
-            keepalive_ms: payload
-                .get("session")
-                .and_then(|s| s.get("keepalive_timeout_seconds"))
-                .and_then(Value::as_u64)
-                .unwrap_or(10)
-                * 1000,
+/// Reads an EventSub message.
+pub fn parse_frame(message: &str) -> Result<Frame, String> {
+    let mut frame: Value = serde_json::from_str(message).map_err(|e| e.to_string())?;
+    let event = frame["payload"]["event"].take();
+    let (metadata, payload) = (&frame["metadata"], &frame["payload"]);
+    let (session, subscription) = (&payload["session"], &payload["subscription"]);
+    Ok(
+        match metadata["message_type"].as_str().unwrap_or_default() {
+            "session_welcome" => Frame::Welcome {
+                session: required(session, "id")?,
+                keepalive_ms: session["keepalive_timeout_seconds"].as_u64().unwrap_or(10) * 1000,
+            },
+            "session_keepalive" => Frame::Keepalive,
+            "session_reconnect" => Frame::Reconnect {
+                url: required(session, "reconnect_url")?,
+            },
+            "revocation" => Frame::Revocation {
+                kind: text(subscription, "type"),
+                status: text(subscription, "status"),
+            },
+            "notification" => Frame::Notification {
+                id: text(metadata, "message_id"),
+                kind: text(metadata, "subscription_type"),
+                event,
+            },
+            other => Frame::Other(other.to_owned()),
         },
-        "session_keepalive" => Frame::Keepalive,
-        "session_reconnect" => Frame::Reconnect {
-            url: payload
-                .get("session")
-                .and_then(|s| s.get("reconnect_url"))
-                .and_then(Value::as_str)
-                .ok_or("no reconnect url")?
-                .to_owned(),
-        },
-        "revocation" => Frame::Revocation {
-            kind: payload
-                .get("subscription")
-                .and_then(|s| s.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            status: payload
-                .get("subscription")
-                .and_then(|s| s.get("status"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-        },
-        "notification" => Frame::Notification {
-            id: frame
-                .get("metadata")
-                .and_then(|m| m.get("message_id"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            kind: frame
-                .get("metadata")
-                .and_then(|m| m.get("subscription_type"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            event: payload.get("event").cloned().unwrap_or(Value::Null),
-        },
-        other => Frame::Other(other.to_owned()),
-    })
+    )
 }
 
-/// One thing that happened, as the fields carry it: whichever of these an
-/// event doesn't have stays empty or zero.
+/// An event, as the fields show it. What it doesn't have is empty or 0.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Fact {
-    /// Its subscription type, which is what a mapping conditions on.
+    /// The type of its subscription.
     pub kind: String,
-    /// A chat message's id, and the id of who sent it.
+    /// The id of a chat message, and of its sender.
     pub id: String,
     pub user_id: String,
     pub user: String,
@@ -556,9 +439,9 @@ pub struct Fact {
     pub level: f64,
     pub progress: f64,
     pub goal: f64,
-    /// A gifted sub's count.
+    /// How many subs were gifted.
     pub gifts: f64,
-    /// A poll's title, status, leading-or-winning choice and total votes.
+    /// A poll's title, status, leading choice and number of votes.
     pub title: String,
     pub status: String,
     pub winner: String,
@@ -566,25 +449,30 @@ pub struct Fact {
 }
 
 fn text(event: &Value, key: &str) -> String {
-    event
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
+    event[key].as_str().unwrap_or_default().to_owned()
 }
 
-/// A number Twitch sends as JSON, or as text (a subscription's `tier`,
-/// `"1000"` to `"3000"`).
+/// `text` without the blanks and invisible characters at its end. Some chat
+/// apps add them to every second equal message, so Twitch doesn't refuse it as
+/// a repeat.
+pub fn typed(text: &str) -> &str {
+    text.trim_end_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(c, '\u{34f}' | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{206f}')
+            || matches!(c, '\u{feff}' | '\u{e0000}')
+    })
+}
+
+/// A number that Twitch sends as a number or as text.
 fn number(event: &Value, key: &str) -> f64 {
-    let value = event.get(key);
+    let value = &event[key];
     value
-        .and_then(Value::as_f64)
-        .or_else(|| value?.as_str()?.parse().ok())
-        .unwrap_or(0.0)
+        .as_f64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .unwrap_or_default()
 }
 
-/// Reads `kind`'s event. A type this build doesn't handle is `None`, not an
-/// error: Twitch may add one the token's scopes also cover.
+/// Reads an event. Returns `None` for a type this version doesn't know.
 pub fn decode(kind: &str, event: &Value) -> Option<Fact> {
     let mut fact = Fact {
         kind: kind.to_owned(),
@@ -595,20 +483,14 @@ pub fn decode(kind: &str, event: &Value) -> Option<Fact> {
             fact.id = text(event, "message_id");
             fact.user_id = text(event, "chatter_user_id");
             fact.user = text(event, "chatter_user_name");
-            fact.message = event
-                .get("message")
-                .map(|m| text(m, "text"))
-                .unwrap_or_default();
-            fact.bits = event.get("cheer").map(|c| number(c, "bits")).unwrap_or(0.0);
+            fact.message = typed(&text(&event["message"], "text")).to_owned();
+            fact.bits = number(&event["cheer"], "bits");
             fact.reward = text(event, "channel_points_custom_reward_id");
         }
         "channel.channel_points_custom_reward_redemption.add" => {
             fact.user = text(event, "user_name");
-            fact.input = text(event, "user_input");
-            fact.reward = event
-                .get("reward")
-                .map(|r| text(r, "title"))
-                .unwrap_or_default();
+            fact.input = typed(&text(event, "user_input")).to_owned();
+            fact.reward = text(&event["reward"], "title");
         }
         "channel.subscribe" => {
             fact.user = text(event, "user_name");
@@ -618,10 +500,7 @@ pub fn decode(kind: &str, event: &Value) -> Option<Fact> {
             fact.user = text(event, "user_name");
             fact.tier = number(event, "tier");
             fact.months = number(event, "cumulative_months");
-            fact.message = event
-                .get("message")
-                .map(|m| text(m, "text"))
-                .unwrap_or_default();
+            fact.message = typed(&text(&event["message"], "text")).to_owned();
         }
         "channel.subscription.gift" => {
             fact.user = text(event, "user_name");
@@ -631,7 +510,7 @@ pub fn decode(kind: &str, event: &Value) -> Option<Fact> {
         "channel.cheer" => {
             fact.user = text(event, "user_name");
             fact.bits = number(event, "bits");
-            fact.message = text(event, "message");
+            fact.message = typed(&text(event, "message")).to_owned();
         }
         "channel.raid" => {
             fact.user = text(event, "from_broadcaster_user_name");
@@ -644,33 +523,22 @@ pub fn decode(kind: &str, event: &Value) -> Option<Fact> {
             fact.level = number(event, "level");
             fact.progress = number(event, "progress");
             fact.goal = number(event, "goal");
-            // v2 renamed the totals; keep the one that is there.
+            // Version 2 renamed the total.
             fact.bits = number(event, "total");
         }
         "stream.online" | "stream.offline" => {}
         "channel.poll.begin" | "channel.poll.progress" | "channel.poll.end" => {
             fact.title = text(event, "title");
             fact.status = text(event, "status");
-            let mut best: Option<(&str, f64)> = None;
-            let mut total = 0.0;
-            for choice in event
-                .get("choices")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
+            // The first of the choices with the most votes.
+            let mut most = -1.0;
+            for choice in event["choices"].as_array().into_iter().flatten() {
                 let votes = number(choice, "votes");
-                total += votes;
-                if best.is_none_or(|(_, b)| votes > b) {
-                    best = Some((
-                        choice.get("title").and_then(Value::as_str).unwrap_or(""),
-                        votes,
-                    ));
+                fact.votes += votes;
+                if votes > most {
+                    most = votes;
+                    fact.winner = text(choice, "title");
                 }
-            }
-            fact.votes = total;
-            if let Some((title, _)) = best {
-                fact.winner = title.to_owned();
             }
         }
         _ => return None,
@@ -698,7 +566,7 @@ mod tests {
         assert_eq!(identity.scopes.len(), 2);
 
         let missing = parse_validate(&json!({ "login": "cool_user" }));
-        assert!(missing.is_err(), "a token without a client names nothing");
+        assert!(missing.is_err(), "the client id is required");
     }
 
     #[test]
@@ -818,8 +686,23 @@ mod tests {
         assert_eq!(fact.bits, 137.0, "the running total");
         assert!(
             decode("channel.shield_mode.begin", &event).is_none(),
-            "an event this build doesn't handle is skipped, not guessed"
+            "an unknown event is ignored"
         );
+    }
+
+    #[test]
+    fn invisible_endings_of_what_a_viewer_typed_are_left_out() {
+        let said = |text: &str| {
+            let event = json!({ "message": { "text": text } });
+            decode("channel.chat.message", &event).unwrap().message
+        };
+        for end in ["", " \u{e0000}", " \u{34f}", "\u{206d}", " \u{200b} "] {
+            assert_eq!(said(&format!("test me{end}")), "test me", "{end:?}");
+        }
+        // Emoji can end with characters that have no shape of their own.
+        for emoji in ["❤\u{fe0f}", "🏴\u{e0067}\u{e0062}\u{e007f}"] {
+            assert_eq!(said(emoji), emoji);
+        }
     }
 
     #[test]

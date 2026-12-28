@@ -1,4 +1,4 @@
-//! How the camera moves: offsets, turns, plays, pacing and smoothing.
+//! Moving the camera: offsets, turns, plays, pacing and smoothing.
 use crate::*;
 
 use super::support::*;
@@ -51,7 +51,7 @@ fn the_world_moves_and_turns_ignore_where_the_camera_faces() {
     let pose = sent_pose(&cam.handle(call("move_world", &[0.0, 0.0, 1.0]))).unwrap();
     assert!(close(pose, [5.0, 1.0, 1.0, 0.0, 90.0, 0.0]), "{pose:?}");
     // Looking straight down, a world yaw keeps the view down and turns the
-    // picture about it.
+    // image.
     let mut cam = known([0.0, 0.0, 0.0, 90.0, 0.0, 0.0]);
     let pose = sent_pose(&cam.handle(call("turn_world", &[0.0, 30.0, 0.0]))).unwrap();
     let forward = rotation(&pose) * Vec3::Z;
@@ -220,15 +220,15 @@ fn a_play_run_to_its_end_emits_play_ended_and_a_stopped_one_doesnt() {
 }
 
 #[test]
-fn a_play_with_no_steps_ends_at_once() {
+fn a_play_with_no_steps_ends_right_away() {
     let mut cam = known([0.0; 6]);
     assert_eq!(replied(&cam.handle(fly(5, &[]))), [5], "no steps");
 }
 
 #[test]
 fn a_play_runs_on_the_stand_in_before_vrchat_reports_a_pose() {
-    // A mapping's play is independent of the game: the stand-in flies, the
-    // call answers when the play ends, and VRChat is sent nothing.
+    // Without a camera in VRChat, a play moves the stand-in. The call is
+    // answered when it ends, and nothing is sent to VRChat.
     let mut cam = Camera::default();
     let out = cam.handle(fly(4, &[lin([0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0])]));
     assert!(replied(&out).is_empty(), "the play is still running");
@@ -282,7 +282,8 @@ fn legs(steps: &[Step], closed: bool) -> Vec<Leg> {
         .collect()
 }
 
-/// Steps along +z, each (metres, seconds, the ramp leaving, arriving).
+/// Steps along +z, each with its meters, seconds, and ramps at its start and
+/// end.
 fn ramped(steps: &[[f32; 4]]) -> Vec<Step> {
     steps
         .iter()
@@ -290,16 +291,16 @@ fn ramped(steps: &[[f32; 4]]) -> Vec<Step> {
         .collect()
 }
 
-/// A track of `keys` ramps, `seconds` and `metres` apart.
-fn track(ramps: &[f32], seconds: f32, metres: f32) -> Vec<Step> {
+/// A track of `keys` ramps, `seconds` and `meters` apart.
+fn track(ramps: &[f32], seconds: f32, meters: f32) -> Vec<Step> {
     let steps: Vec<[f32; 4]> = ramps
         .windows(2)
-        .map(|r| [metres, seconds, r[0], r[1]])
+        .map(|r| [meters, seconds, r[0], r[1]])
         .collect();
     ramped(&steps)
 }
 
-/// How fast `leg` goes `t` (0–1) of the way through its time.
+/// The speed of `leg` after the fraction `t` of its duration.
 fn speed(leg: &Leg, t: f32) -> f32 {
     let d = 1e-3;
     let (a, b) = ((t - d).max(0.0), (t + d).min(1.0));
@@ -363,7 +364,7 @@ fn a_key_is_passed_at_one_speed_and_its_ramp_is_its_own() {
     assert_eq!(after[0].heights[0], ramp[0].heights[0]);
     assert_eq!(after[1].heights[1], ramp[1].heights[1]);
     assert_eq!(after[2].heights, ramp[2].heights, "no other key moves");
-    // Four legs away nothing at all.
+    // Four legs away, nothing changes.
     let long = track(&[0.0, 30.0, -20.0, 50.0, 0.0, 10.0], 1.0, 1.0);
     let mut other = long.clone();
     other[0][OUT_RAMP] = 90.0;
@@ -424,7 +425,7 @@ fn a_hold_a_jump_and_a_turn_in_place_break_the_speed_from_leg_to_leg() {
             assert!((legs[0].reached(t) - t).abs() < 1e-5, "even to its end");
         }
     }
-    // Two turns in place run on from one into the other.
+    // The speed continues between two turns in place.
     let turns = [turn, lin([0.0, 0.0, 0.0, 0.0, 30.0, 0.0, 1.0])];
     let legs = legs(&turns, false);
     assert!(legs[0].reached(0.9) > 0.9, "the faster slows into the key");
@@ -660,7 +661,7 @@ fn a_dragged_key_sets_its_time_and_ramp_and_the_track_is_kept_once_let_go() {
     assert_eq!(steps[0][IN_RAMP], steps[1][OUT_RAMP], "one ramp a key");
     cam.handle(drag_key(0, 9.0, 0.0, true));
     assert_eq!(at(&cam)[0], [0.0, 0.0], "the start in height alone");
-    // Its curve is one Bezier a leg, through every key.
+    // The curve has one Bézier piece per leg, through every key.
     let curve = plot(&cam).unwrap().items.iter().find_map(|i| match i {
         Drawn::Curve(c) => Some(c.clone()),
         _ => None,
@@ -691,7 +692,7 @@ fn a_dragged_key_sets_its_time_and_ramp_and_the_track_is_kept_once_let_go() {
     long.handle(chosen(EDITOR, "timeline", 1));
     assert!(shown(&long, true)
         .iter()
-        .any(|t| t.starts_with("Ramps are edited")));
+        .any(|t| t.starts_with("You can edit ramps")));
 }
 
 #[test]
@@ -799,8 +800,8 @@ fn an_old_track_of_7_numbers_loads_straight_on_an_even_ramp_and_steps_round_trip
     assert_eq!(steps_of(&steps_value(&steps)), steps);
 }
 
-/// A step's map reads a key left out as 0, and a pose and a step sent as
-/// lists by an earlier version read as they did.
+/// A key left out of a step's map is 0. Earlier versions sent poses and steps
+/// as lists, which still work.
 #[test]
 fn a_map_leaves_out_zeros_and_a_list_still_reads() {
     let map = |keys: &[(&str, f64)]| {
@@ -907,14 +908,14 @@ fn a_looping_track_goes_round_until_stopped() {
 }
 
 #[test]
-fn the_elastic_moves_at_once_keeps_up_with_a_steady_move_and_stops_without_overshoot() {
+fn smoothing_starts_right_away_keeps_up_with_a_steady_move_and_stops_without_overshoot() {
     let (rate, speed) = (4.0, 2.0);
     let left = (-rate * FRAME).exp();
     let mut jump = Follow::at([0.0; 6]);
     jump.step(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], rate, FRAME);
     assert!(
         (jump.pose[0] - (1.0 - left)).abs() < 1e-6,
-        "the first tick closes its share at once, no build-up: {:?}",
+        "the first tick already moves: {:?}",
         jump.pose
     );
     let mut f = Follow::at([0.0; 6]);
@@ -975,7 +976,7 @@ fn smoothing_is_done_here_with_vrchats_off_while_this_drives_and_back_on_at_rest
         offs += usize::from(smooth(&out) == Some(vec![OscArg::Bool(false)]));
         yaws.extend(sent_pose(&out).map(|p| p[4]));
     }
-    assert_eq!(offs, 1, "VRChat's smoothing goes off once, as this starts");
+    assert_eq!(offs, 1, "VRChat's smoothing is switched off once");
     assert!(
         yaws.windows(2).all(|w| w[1] > w[0]) && *yaws.last().unwrap() > 360.0,
         "the turn eases on past 360° without a swing back, a move beside it: {yaws:?}"
@@ -990,7 +991,7 @@ fn smoothing_is_done_here_with_vrchats_off_while_this_drives_and_back_on_at_rest
     }));
     assert!(
         cam.smoothing(),
-        "VRChat's echo of this switching it off is not the person's"
+        "VRChat reporting that it is off doesn't change the user's setting"
     );
     cam.handle(held("fly:yaw_right", false));
     cam.handle(held("fly:forward", false));
@@ -1083,11 +1084,7 @@ fn every_key_holds_the_cameras_optics_and_a_play_applies_them_at_each_key() {
     );
     cam.handle(edit("play"));
     let zooms = sent_while_playing(&mut cam, "/usercamera/Zoom");
-    assert_eq!(
-        zooms,
-        [90.0],
-        "whole as the play reaches the key, never eased"
-    );
+    assert_eq!(zooms, [90.0], "set when the play reaches the key");
     let Some(Value::List(steps)) = reply_of(&cam.handle(named(9, "track", "Track", &[])), 9) else {
         panic!("a track's steps");
     };
@@ -1095,7 +1092,7 @@ fn every_key_holds_the_cameras_optics_and_a_play_applies_them_at_each_key() {
         steps
             .iter()
             .all(|s| matches!(s, Value::Map(keys) if keys.len() == WIRE)),
-        "what crosses has no optics"
+        "scripts don't see the optics"
     );
 }
 
@@ -1114,7 +1111,7 @@ fn a_track_kept_without_optics_leaves_the_settings_alone_until_a_key_is_set() {
     assert_eq!(t.optics.map(|o| o[0]), Some(70.0));
     assert!(
         t.steps.iter().all(|s| s[OPTICS] == 70.0),
-        "every key takes the camera's, so nothing changes until one differs"
+        "every key gets the camera's current optics"
     );
 }
 
@@ -1128,7 +1125,7 @@ fn a_jump_to_a_key_or_a_tracks_start_is_exact_while_smoothing() {
     let out = cam.handle(edit("key_go"));
     assert!(
         sent_pose(&out).is_some_and(|p| same_pose(p, KEYS[1])),
-        "at once"
+        "right away"
     );
     assert!(cam.follow.is_none());
     cam.handle(pose_in(HERE));
@@ -1136,7 +1133,7 @@ fn a_jump_to_a_key_or_a_tracks_start_is_exact_while_smoothing() {
     let out = cam.handle(chosen(EDITOR, "timeline", 0));
     assert!(
         sent_pose(&out).is_some_and(|p| same_pose(p, START)),
-        "the start at once"
+        "the start right away"
     );
     cam.handle(edit("play"));
     let first = sent_pose(&cam.handle(timer(PLAY))).unwrap();

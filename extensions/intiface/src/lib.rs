@@ -1,82 +1,73 @@
-//! Device control through Intiface: `@INTIFACE.vibrate` drives the devices a
-//! local Intiface server has connected, from mappings and scripts, and from a
-//! contact's when this person consents.
+//! `@INTIFACE`: vibrates devices through a local Intiface server.
 //!
-//! It speaks the Buttplug protocol as plain JSON over a socket the client holds,
-//! so it has no Buttplug client and no IO of its own. Every event is one step,
-//! then one reconcile of what is wanted against what exists, then one publish of
-//! what changed.
+//! One task keeps the connection (`linked`), and each running call has its
+//! own (`vibrate`).
 //!
-//! A vibration has no duration in the protocol: it runs until something stops
-//! it. So stopping is layered. Every drive has a length, ended by a timer here.
-//! A cancelled flow, `stop`, and a device leaving each end it. And when this
-//! module stops, faults, or the client exits or dies, the socket closes and the
-//! server stops every device: measured against Intiface Engine 5.0.5, a stop
-//! arrives within a millisecond of a close or a killed process.
-//!
-//! What a hung client keeps running is the one gap left: its socket stays open.
-//! Only `MaxPingTime` closes that, which Intiface leaves off by default. When a
-//! server sets one, this module pings well inside it.
-//!
-//! Build: `cargo wasm -p intiface`.
+//! The protocol has no duration: a device runs until something stops it. Each
+//! call stops its outputs when it ends for any reason (`Holding`). If the
+//! extension or the client stops or crashes, the connection closes and the
+//! server stops every device. A client that freezes with the connection open is
+//! only caught by the server's ping limit, which is off by default.
 
 mod manifest;
 mod page;
 mod protocol;
 
-use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Duration;
 
-use vrc_we_sdk::{
-    Command, Data, Endpoint, Event, Extension, Manifest, Node, Status, UiEvent, Value,
-};
+use vrc_we_sdk::tasks::{race, App, Conn, Cx, Either, Task, Tasks};
+use vrc_we_sdk::{Endpoint, Event, Manifest, UiEvent, Value};
 
 use page::{Snapshot, State};
 use protocol::{Device, Message};
 
-vrc_we_sdk::export!(Intiface);
+vrc_we_sdk::export!(Tasks<Intiface>);
 
 const PAGE: &str = "intiface";
 const K_LIMIT: &str = "limit";
 
-/// The longest one call may run, in seconds. A longer effect is a script asking
-/// again, which keeps a stalled script from holding a device.
+/// The longest one call can run, in seconds.
 const SECONDS_MAX: f64 = 300.0;
-/// Drives running at once. Each holds a timer, of which the host allows 64.
+/// How many calls can run at the same time.
 const DRIVES_MAX: usize = 16;
-/// The shortest and the longest wait before looking for the server again.
-const RETRY_MS: u32 = 5_000;
-const RETRY_MAX_MS: u32 = 60_000;
-/// How long a server that accepted the socket has to answer.
-const GREETING_MS: u32 = 5_000;
+/// The shortest wait before trying to connect again. It doubles each time, up
+/// to [`RETRY_MAX`].
+const RETRY: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+/// How long the server has to answer after the socket opens.
+const GREETING: Duration = Duration::from_secs(5);
 
-/// Where the socket has got to.
+/// The state of the connection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Link {
+    /// Connecting, or waiting for the server's first answer.
     #[default]
-    Closed,
-    Opening(u64),
-    Greeting(u64),
-    Ready(u64),
+    Asking,
+    /// Waiting to try again.
+    Resting,
+    Ready,
+    /// Intiface refused this client. Trying again wouldn't help, so it waits
+    /// for Reconnect.
+    Refused,
 }
 
-impl Link {
-    fn socket(self) -> Option<u64> {
-        match self {
-            Self::Closed => None,
-            Self::Opening(id) | Self::Greeting(id) | Self::Ready(id) => Some(id),
-        }
-    }
+/// How a session with the server ended.
+enum End {
+    Lost(Option<String>),
+    Refused(String),
 }
 
-/// One output a drive holds.
+/// One output of a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Target {
     device: u32,
     feature: u32,
 }
 
-/// A running call: it answers when it ends, and owns the outputs it holds, each
-/// of which only one drive can hold.
+/// The outputs a running call is driving. An output belongs to one call at a
+/// time. A call that has lost all of its outputs has been stopped or taken
+/// over.
 #[derive(Debug, Clone, PartialEq)]
 struct Drive {
     call: u64,
@@ -84,113 +75,229 @@ struct Drive {
     level: f64,
 }
 
-fn timer_of(call: u64) -> String {
-    format!("drive-{call}")
-}
-
 #[derive(Default)]
 pub struct Intiface {
-    started: bool,
     link: Link,
-    /// Why Intiface refused this client. It holds until Reconnect, since asking
-    /// again would meet the same answer.
-    refused: Option<String>,
-    /// A server has answered since the last Reconnect, so a lost one is news.
+    /// The task that keeps the connection. Replacing it reconnects.
+    linked: Option<Task>,
+    /// The connection, once the server has answered.
+    server: Option<Rc<Conn>>,
+    /// Whether the server has answered since the last Reconnect.
     answered: bool,
     devices: Vec<Device>,
     drives: Vec<Drive>,
-    /// The strongest this person allows, on every path: none until it has been
-    /// read, and nothing runs before then.
+    /// Strongest allowed. `None` until it is loaded, and nothing runs before
+    /// that.
     limit: Option<f64>,
     scanning: bool,
-    backoff_ms: u32,
-    retry_armed: bool,
     next_id: u64,
-    max_ping_ms: u32,
     error: Option<String>,
-    published: HashMap<&'static str, Value>,
-    shown_page: Option<Node>,
-    shown_status: Option<Status>,
+}
+
+/// Keeps connecting to the server for as long as the extension runs.
+async fn linked(cx: Cx<Intiface>) {
+    let mut wait = RETRY;
+    loop {
+        cx.with(|s| s.link = Link::Asking);
+        let end = session(&cx, &mut wait).await;
+        if !cx.with(|s| s.ended(&cx, end)) {
+            return;
+        }
+        cx.sleep(wait).await;
+        wait = (wait * 2).min(RETRY_MAX);
+    }
+}
+
+/// One connection, from opening to closing. Resets `wait` once the server
+/// answers.
+async fn session(cx: &Cx<Intiface>, wait: &mut Duration) -> End {
+    let server = match cx.open(Endpoint::ws(protocol::URL)).await {
+        Ok(server) => Rc::new(server),
+        Err(error) => return End::Lost(Some(error.to_string())),
+    };
+    server.send(protocol::request_server_info(cx.with(Intiface::id)));
+    let (max_ping_ms, rest) = match cx.timeout(GREETING, greeting(cx, &server)).await {
+        Ok(Ok(greeted)) => greeted,
+        Ok(Err(end)) => return end,
+        Err(_) => return End::Lost(None),
+    };
+    *wait = RETRY;
+    cx.with(|s| {
+        s.greeted(Rc::clone(&server));
+        cx.log("Connected");
+        rest.into_iter().for_each(|m| s.message(cx, m));
+    });
+    let _pings = cx.spawn(|cx| pings(cx, max_ping_ms));
+    loop {
+        match frame(cx, &server).await {
+            Ok(messages) => cx.with(|s| messages.into_iter().for_each(|m| s.message(cx, m))),
+            Err(end) => return end,
+        }
+    }
+}
+
+/// Introduces the client to the server. Returns the server's ping limit and any
+/// messages that came with its answer.
+async fn greeting(cx: &Cx<Intiface>, server: &Conn) -> Result<(u32, Vec<Message>), End> {
+    loop {
+        let mut messages = frame(cx, server).await?.into_iter();
+        while let Some(message) = messages.next() {
+            match message {
+                Message::ServerInfo { max_ping_ms } => {
+                    return Ok((max_ping_ms, messages.collect()));
+                }
+                // Usually the server is older than version 4 of the protocol.
+                Message::Error(why) => return Err(End::Refused(why)),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Waits for the next messages.
+async fn frame(cx: &Cx<Intiface>, server: &Conn) -> Result<Vec<Message>, End> {
+    let text = match server.recv().await {
+        Ok(data) => data.into_text(),
+        Err(closed) => return Err(End::Lost(closed.error)),
+    };
+    Ok(protocol::parse(&text).unwrap_or_else(|e| {
+        cx.with(|s| s.failed(cx, format!("bad frame: {e}")));
+        Vec::new()
+    }))
+}
+
+/// Pings the server, if it asks for that. It does so at a third of the limit,
+/// so one late ping doesn't stop a device.
+async fn pings(cx: Cx<Intiface>, max_ping_ms: u32) {
+    if max_ping_ms == 0 {
+        return;
+    }
+    let every = Duration::from_millis(u64::from(max_ping_ms)) / 3;
+    loop {
+        cx.sleep(every).await;
+        cx.with(|s| {
+            let ping = protocol::ping(s.id());
+            s.send(ping);
+        });
+    }
+}
+
+/// Stops a call's outputs when dropped, however the call ends.
+struct Holding {
+    cx: Cx<Intiface>,
+    call: u64,
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        self.cx.with(|s| s.let_go(self.call));
+    }
+}
+
+/// Runs `vibrate`. Returns true when its time is up, and false if it couldn't
+/// run or was stopped or taken over.
+async fn vibrate(cx: Cx<Intiface>, call: u64, args: Vec<Value>) -> Value {
+    let number = |i: usize| args.get(i).and_then(Value::as_f64).unwrap_or_default();
+    let (intensity, seconds) = (number(0), number(1));
+    let device = args.get(2).and_then(Value::as_str);
+    let device = device.filter(|name| !name.is_empty());
+    if !cx.with(|s| s.can_drive(&cx, device)) {
+        return Value::Bool(false);
+    }
+    if seconds <= 0.0 {
+        return Value::Bool(true);
+    }
+    cx.with(|s| s.take(call, device, intensity));
+    let _holding = Holding {
+        cx: cx.clone(),
+        call,
+    };
+    let time = cx.sleep(Duration::from_secs_f64(seconds));
+    let taken = cx.until(|s| !s.drives.iter().any(|d| d.call == call));
+    Value::Bool(race(time, taken).await == Either::First(()))
 }
 
 impl Intiface {
+    /// Shows and logs a problem.
+    fn failed(&mut self, cx: &Cx<Self>, why: String) {
+        cx.log(&why);
+        self.error = Some(why);
+    }
+
     fn id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
     }
 
-    fn send(&self, out: &mut Vec<Command>, text: String) {
-        if let Some(id) = self.link.socket() {
-            out.push(Command::Send {
-                id,
-                data: Data::Text(text),
-            });
+    fn send(&self, text: String) {
+        if let Some(server) = &self.server {
+            server.send(text);
         }
     }
 
-    /// What the socket and the devices come to.
+    /// The state to show.
     fn state(&self) -> State {
         match self.link {
-            _ if self.refused.is_some() => State::Refused,
-            Link::Ready(_) if self.devices.is_empty() => State::Waiting,
-            Link::Ready(_) => State::Connected,
-            Link::Closed if self.retry_armed && !self.answered => State::NotRunning,
-            _ => State::Connecting,
+            Link::Refused => State::Refused,
+            Link::Ready if self.devices.is_empty() => State::Waiting,
+            Link::Ready => State::Connected,
+            Link::Resting if !self.answered => State::NotRunning,
+            Link::Asking | Link::Resting => State::Connecting,
         }
     }
 
-    /// Opens the socket whenever there should be one: the module's whole job
-    /// needs it, and a loopback dial costs nothing while Intiface is off.
-    fn reconcile(&mut self, out: &mut Vec<Command>) {
-        if !self.started || self.link != Link::Closed || self.retry_armed || self.refused.is_some()
-        {
-            return;
-        }
-        let id = self.id();
-        self.link = Link::Opening(id);
-        out.push(Command::Open {
-            id,
-            to: Endpoint::Ws {
-                url: protocol::URL.to_owned(),
-            },
-        });
+    fn greeted(&mut self, server: Rc<Conn>) {
+        self.server = Some(server);
+        self.link = Link::Ready;
+        self.answered = true;
+        self.error = None;
+        let devices = protocol::request_devices(self.id());
+        self.send(devices);
     }
 
-    /// The socket is gone, and the server stopped every device with it: each
-    /// drive ends, and another socket opens after a wait that grows until a
-    /// server answers.
-    fn lost(&mut self, out: &mut Vec<Command>) {
-        self.link = Link::Closed;
+    /// Records how a session ended. Returns whether to connect again.
+    fn ended(&mut self, cx: &Cx<Self>, end: End) -> bool {
+        self.lost();
+        match end {
+            End::Lost(error) => {
+                // If it never answered, it just isn't running. That isn't an
+                // error.
+                match error {
+                    Some(why) if self.answered => self.failed(cx, why),
+                    None if self.link == Link::Ready => cx.log("Disconnected"),
+                    _ => {}
+                }
+                self.link = Link::Resting;
+                true
+            }
+            End::Refused(why) => {
+                self.failed(cx, why);
+                self.link = Link::Refused;
+                false
+            }
+        }
+    }
+
+    /// Ends every call. The server stops all devices when the connection
+    /// closes.
+    fn lost(&mut self) {
+        self.server = None;
         self.devices.clear();
+        self.drives.clear();
         self.scanning = false;
-        self.max_ping_ms = 0;
-        cancel(out, "ping");
-        cancel(out, "greeting");
-        for drive in std::mem::take(&mut self.drives) {
-            cancel(out, &timer_of(drive.call));
-            reply(out, drive.call, false);
-        }
-        if self.refused.is_some() {
-            return;
-        }
-        let wait = self.backoff_ms.max(RETRY_MS);
-        self.backoff_ms = wait.saturating_mul(2).min(RETRY_MAX_MS);
-        self.retry_armed = true;
-        out.push(Command::Timer {
-            id: "retry".into(),
-            after_ms: wait,
-        });
     }
 
-    fn close(&mut self, out: &mut Vec<Command>) {
-        if let Some(id) = self.link.socket() {
-            out.push(Command::Close { id });
-        }
-        self.lost(out);
+    /// Connects again right away, even after a refusal.
+    fn reconnect(&mut self, cx: &Cx<Self>) {
+        self.lost();
+        self.link = Link::Asking;
+        self.answered = false;
+        self.error = None;
+        self.linked = Some(cx.spawn(linked));
     }
 
-    /// Holds `targets` at `level`, as this person's limit allows.
-    fn hold(&mut self, out: &mut Vec<Command>, targets: &[Target], level: f64) {
+    /// Sets `targets` to `level`.
+    fn hold(&mut self, targets: &[Target], level: f64) {
         for target in targets {
             let Some(output) = self
                 .devices
@@ -202,23 +309,11 @@ impl Intiface {
             };
             let value = output.value(level);
             let id = self.id();
-            self.send(
-                out,
-                protocol::vibrate(id, target.device, target.feature, value),
-            );
+            self.send(protocol::vibrate(id, target.device, target.feature, value));
         }
     }
 
-    /// Ends drive `at`, setting what it held to nothing.
-    fn end(&mut self, out: &mut Vec<Command>, at: usize) -> u64 {
-        let drive = self.drives.remove(at);
-        self.hold(out, &drive.targets, 0.0);
-        cancel(out, &timer_of(drive.call));
-        drive.call
-    }
-
-    /// Every output a call with this `device` name reaches: all of them with
-    /// none.
+    /// The outputs of the device with this name, or of all devices.
     fn targets(&self, device: Option<&str>) -> Vec<Target> {
         self.devices
             .iter()
@@ -232,52 +327,28 @@ impl Intiface {
             .collect()
     }
 
-    /// `vibrate`: it answers true when its time is up, and false when it
-    /// couldn't run or something took it over.
-    fn vibrate(&mut self, out: &mut Vec<Command>, call: u64, args: &[Value]) {
-        let number = |i: usize| match args.get(i) {
-            Some(Value::Number(n)) => *n,
-            _ => 0.0,
-        };
-        let (intensity, seconds) = (number(0), number(1));
-        let device = match args.get(2) {
-            Some(Value::Text(name)) if !name.is_empty() => Some(name.as_str()),
-            _ => None,
-        };
+    /// Whether a call for `device` can run now. Sets the error if not.
+    fn can_drive(&mut self, cx: &Cx<Self>, device: Option<&str>) -> bool {
+        if self.limit.is_none() || self.targets(device).is_empty() {
+            return false;
+        }
+        let room = self.drives.len() < DRIVES_MAX;
+        if !room {
+            self.failed(cx, "Too many calls are vibrating devices already.".into());
+        }
+        room
+    }
+
+    /// Starts driving `device` for `call`, within the limit. Outputs are taken
+    /// from the calls that had them.
+    fn take(&mut self, call: u64, device: Option<&str>, intensity: f64) {
         let targets = self.targets(device);
-        let Some(limit) = self.limit.filter(|_| !targets.is_empty()) else {
-            reply(out, call, false);
-            return;
-        };
-        if self.drives.len() >= DRIVES_MAX {
-            self.error = Some("Too many drives at once.".into());
-            reply(out, call, false);
-            return;
-        }
-        if seconds <= 0.0 {
-            reply(out, call, true);
-            return;
-        }
-        // An output has one holder: whoever asked last.
         for drive in &mut self.drives {
             drive.targets.retain(|t| !targets.contains(t));
         }
-        let mut at = 0;
-        while at < self.drives.len() {
-            if self.drives[at].targets.is_empty() {
-                let drive = self.drives.remove(at);
-                cancel(out, &timer_of(drive.call));
-                reply(out, drive.call, false);
-            } else {
-                at += 1;
-            }
-        }
-        let level = intensity.min(limit);
-        self.hold(out, &targets, level);
-        out.push(Command::Timer {
-            id: timer_of(call),
-            after_ms: (seconds * 1000.0) as u32,
-        });
+        self.drives.retain(|d| !d.targets.is_empty());
+        let level = intensity.min(self.limit.unwrap_or(0.0));
+        self.hold(&targets, level);
         self.drives.push(Drive {
             call,
             targets,
@@ -285,28 +356,29 @@ impl Intiface {
         });
     }
 
-    /// Stops everything, on the server's own word: what isn't a drive of this
-    /// module stops too.
-    fn stop(&mut self, out: &mut Vec<Command>) {
-        let id = self.id();
-        self.send(out, protocol::stop_all(id));
-        for drive in std::mem::take(&mut self.drives) {
-            cancel(out, &timer_of(drive.call));
-            reply(out, drive.call, false);
+    /// Stops the outputs that `call` still has.
+    fn let_go(&mut self, call: u64) {
+        if let Some(at) = self.drives.iter().position(|d| d.call == call) {
+            let drive = self.drives.remove(at);
+            self.hold(&drive.targets, 0.0);
         }
     }
 
-    /// A lower limit reaches what is already running.
-    fn set_limit(&mut self, out: &mut Vec<Command>, limit: f64) {
+    /// Stops every device, including what other programs started.
+    fn stop(&mut self) {
+        let stop = protocol::stop_all(self.id());
+        self.send(stop);
+        self.drives.clear();
+    }
+
+    /// Changes the limit, and lowers what is running if needed.
+    fn set_limit(&mut self, cx: &Cx<Self>, limit: f64) {
         let limit = limit.clamp(0.0, 1.0);
         self.limit = Some(limit);
-        out.push(Command::Store {
-            key: K_LIMIT.into(),
-            value: limit.to_string(),
-        });
+        cx.store(K_LIMIT, limit.to_string());
         for drive in self.drives.clone() {
             if drive.level > limit {
-                self.hold(out, &drive.targets, limit);
+                self.hold(&drive.targets, limit);
             }
         }
         for drive in &mut self.drives {
@@ -314,9 +386,10 @@ impl Intiface {
         }
     }
 
-    /// The whole list replaces the last: an index that left may come back as
-    /// another device, so a drive holds only what is still the same output.
-    fn devices_changed(&mut self, out: &mut Vec<Command>, devices: Vec<Device>) {
+    /// Takes in the server's new list of devices. The server can give a
+    /// device's old index to another device, so calls keep only outputs that
+    /// haven't changed.
+    fn devices_changed(&mut self, devices: Vec<Device>) {
         let kept = |t: &Target, old: &[Device], new: &[Device]| {
             let name = |list: &[Device]| {
                 list.iter()
@@ -328,192 +401,79 @@ impl Intiface {
         for drive in &mut self.drives {
             drive.targets.retain(|t| kept(t, &self.devices, &devices));
         }
+        self.drives.retain(|d| !d.targets.is_empty());
         self.devices = devices;
-        let mut at = 0;
-        while at < self.drives.len() {
-            if self.drives[at].targets.is_empty() {
-                let drive = self.drives.remove(at);
-                cancel(out, &timer_of(drive.call));
-                reply(out, drive.call, false);
-            } else {
-                at += 1;
-            }
+    }
+
+    fn message(&mut self, cx: &Cx<Self>, message: Message) {
+        match message {
+            Message::Devices(devices) => self.devices_changed(devices),
+            Message::ScanningFinished => self.scanning = false,
+            Message::Error(why) => self.failed(cx, why),
+            Message::ServerInfo { .. } | Message::Other => {}
         }
     }
 
-    fn frame(&mut self, out: &mut Vec<Command>, text: &str) {
-        let messages = match protocol::parse(text) {
-            Ok(messages) => messages,
-            Err(e) => {
-                self.error = Some(format!("bad frame: {e}"));
-                return;
-            }
-        };
-        for message in messages {
-            match message {
-                Message::ServerInfo { max_ping_ms } => {
-                    if let Link::Greeting(id) = self.link {
-                        self.link = Link::Ready(id);
-                    }
-                    cancel(out, "greeting");
-                    self.answered = true;
-                    self.backoff_ms = 0;
-                    self.error = None;
-                    self.max_ping_ms = max_ping_ms;
-                    self.arm_ping(out);
-                    let id = self.id();
-                    self.send(out, protocol::request_devices(id));
-                }
-                Message::Devices(devices) => self.devices_changed(out, devices),
-                Message::ScanningFinished => self.scanning = false,
-                // Refused while greeting is about the client itself, usually
-                // a server older than the spec it asked for.
-                Message::Error(why) if matches!(self.link, Link::Greeting(_)) => {
-                    self.refused = Some(why.clone());
-                    self.error = Some(why);
-                    self.close(out);
-                }
-                Message::Error(why) => self.error = Some(why),
-                Message::Other => {}
-            }
-        }
+    fn scan(&mut self, on: bool) {
+        let id = self.id();
+        self.send(match on {
+            true => protocol::start_scanning(id),
+            false => protocol::stop_scanning(id),
+        });
+        self.scanning = on;
     }
 
-    /// Pings at a third of the server's limit, when it has one, so one late
-    /// tick doesn't stop a device.
-    fn arm_ping(&self, out: &mut Vec<Command>) {
-        if self.max_ping_ms > 0 {
-            out.push(Command::Timer {
-                id: "ping".into(),
-                after_ms: (self.max_ping_ms / 3).max(1),
-            });
-        }
-    }
-
-    fn step(&mut self, event: Event, out: &mut Vec<Command>) {
-        match event {
-            Event::Start => {
-                self.started = true;
-                out.push(Command::Load {
-                    key: K_LIMIT.into(),
-                });
-            }
-            Event::Loaded { key, value } if key == K_LIMIT => {
-                let stored = value.and_then(|text| text.parse::<f64>().ok());
-                self.limit = Some(stored.unwrap_or(1.0).clamp(0.0, 1.0));
-            }
-            Event::Opened { id } if self.link == Link::Opening(id) => {
-                self.link = Link::Greeting(id);
-                let request = self.id();
-                self.send(out, protocol::request_server_info(request));
-                out.push(Command::Timer {
-                    id: "greeting".into(),
-                    after_ms: GREETING_MS,
-                });
-            }
-            Event::Received { id, data } if self.link.socket() == Some(id) => {
-                let text = match data {
-                    Data::Text(text) => text,
-                    Data::Bytes(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                };
-                self.frame(out, &text);
-            }
-            Event::Closed { id, error } if self.link.socket() == Some(id) => {
-                // A server that was never there isn't an error worth showing.
-                if self.answered {
-                    self.error = error;
-                }
-                self.lost(out);
-            }
-            Event::Timer { id, .. } => match id.as_str() {
-                "retry" => self.retry_armed = false,
-                "greeting" => self.close(out),
-                "ping" => {
-                    if matches!(self.link, Link::Ready(_)) {
-                        let request = self.id();
-                        self.send(out, protocol::ping(request));
-                        self.arm_ping(out);
-                    }
-                }
-                timer => {
-                    let ended = self.drives.iter().position(|d| timer_of(d.call) == timer);
-                    if let Some(at) = ended {
-                        let call = self.end(out, at);
-                        reply(out, call, true);
-                    }
-                }
-            },
-            Event::Call {
-                id, method, args, ..
-            } => match method.as_str() {
-                "vibrate" => self.vibrate(out, id, &args),
-                "stop" => {
-                    self.stop(out);
-                    reply(out, id, true);
-                }
-                _ => reply(out, id, false),
-            },
-            // The caller stopped waiting: its effect ends, and a reply would
-            // be dropped.
-            Event::Cancel { id } => {
-                if let Some(at) = self.drives.iter().position(|d| d.call == id) {
-                    self.end(out, at);
-                }
-            }
-            Event::Ui { event, .. } => self.ui(out, event),
+    fn pressed(&mut self, cx: &Cx<Self>, button: &str) {
+        match button {
+            "stop" => self.stop(),
+            "scan" => self.scan(true),
+            "scan_stop" => self.scan(false),
+            "reconnect" => self.reconnect(cx),
             _ => {}
         }
     }
+}
 
-    fn ui(&mut self, out: &mut Vec<Command>, event: UiEvent) {
+impl App for Intiface {
+    fn manifest() -> Manifest {
+        manifest::build()
+    }
+
+    async fn start(cx: Cx<Self>) {
+        cx.with(|s| s.linked = Some(cx.spawn(linked)));
+        let stored = cx.load(K_LIMIT).await.and_then(|text| text.parse().ok());
+        cx.with(|s| s.limit = Some(stored.unwrap_or(1.0_f64).clamp(0.0, 1.0)));
+    }
+
+    fn event(&mut self, cx: &Cx<Self>, event: Event) {
         match event {
-            UiEvent::Number { id, value } if id == "limit" => self.set_limit(out, value),
-            UiEvent::Pressed { id } => match id.as_str() {
-                "stop" => self.stop(out),
-                "scan" => {
-                    let request = self.id();
-                    self.send(out, protocol::start_scanning(request));
-                    self.scanning = true;
+            Event::Call {
+                id, method, args, ..
+            } => match method.as_str() {
+                "vibrate" => cx.answer(id, |cx| vibrate(cx, id, args)),
+                method => {
+                    let stops = method == "stop";
+                    if stops {
+                        self.stop();
+                    }
+                    cx.reply(id, stops);
                 }
-                "scan_stop" => {
-                    let request = self.id();
-                    self.send(out, protocol::stop_scanning(request));
-                    self.scanning = false;
-                }
-                // Asks again: what was refused, and the socket, at once.
-                "reconnect" => {
-                    self.refused = None;
-                    self.answered = false;
-                    self.error = None;
-                    self.close(out);
-                    self.backoff_ms = 0;
-                    self.retry_armed = false;
-                    cancel(out, "retry");
-                }
+            },
+            Event::Ui { event, .. } => match event {
+                UiEvent::Number { id, value } if id == "limit" => self.set_limit(cx, value),
+                UiEvent::Pressed { id } => self.pressed(cx, &id),
                 _ => {}
             },
             _ => {}
         }
     }
 
-    /// Publishes what changed since the last publish.
-    fn publish(&mut self, out: &mut Vec<Command>) {
+    fn publish(&self, cx: &Cx<Self>) {
         let state = self.state();
         let level = self.drives.iter().map(|d| d.level).fold(0.0, f64::max);
-        let fields = [
-            ("connected", Value::Bool(state == State::Connected)),
-            ("devices", Value::Number(self.devices.len() as f64)),
-            ("level", Value::Number(level)),
-        ];
-        for (name, value) in fields {
-            if self.published.get(name) != Some(&value) {
-                self.published.insert(name, value.clone());
-                out.push(Command::Field {
-                    name: name.to_owned(),
-                    value,
-                });
-            }
-        }
+        cx.field("connected", state == State::Connected);
+        cx.field("devices", self.devices.len() as f64);
+        cx.field("level", level);
         let view = page::view(&Snapshot {
             state,
             devices: &self.devices,
@@ -522,50 +482,17 @@ impl Intiface {
             running: !self.drives.is_empty(),
             error: self.error.as_deref(),
         });
-        if self.shown_page.as_ref() != Some(&view) {
-            self.shown_page = Some(view.clone());
-            out.push(Command::Page {
-                page: PAGE.into(),
-                view,
-            });
-        }
-        let status = page::bar(state);
-        if self.shown_status.as_ref() != Some(&status) {
-            self.shown_status = Some(status.clone());
-            out.push(Command::Status(Some(status)));
-        }
-    }
-}
-
-fn cancel(out: &mut Vec<Command>, id: &str) {
-    out.push(Command::CancelTimer { id: id.to_owned() });
-}
-
-fn reply(out: &mut Vec<Command>, id: u64, value: bool) {
-    out.push(Command::Reply {
-        id,
-        value: Value::Bool(value),
-    });
-}
-
-impl Extension for Intiface {
-    fn manifest(&self) -> Manifest {
-        manifest::build()
-    }
-
-    fn handle(&mut self, event: Event) -> Vec<Command> {
-        let mut out = Vec::new();
-        self.step(event, &mut out);
-        self.reconcile(&mut out);
-        self.publish(&mut out);
-        out
+        cx.page(PAGE, view);
+        cx.status(Some(page::bar(state)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vrc_we_sdk::Tone;
+    use vrc_we_sdk::{Command, Data, Extension, Tone};
+
+    type Module = Tasks<Intiface>;
 
     fn sent(out: &[Command]) -> Vec<String> {
         out.iter()
@@ -579,7 +506,7 @@ mod tests {
             .collect()
     }
 
-    /// The values `out` holds outputs at, in order.
+    /// The values `out` sets outputs to, in order.
     fn values(out: &[Command]) -> Vec<i64> {
         sent(out)
             .iter()
@@ -614,14 +541,17 @@ mod tests {
         })
     }
 
-    fn timer(out: &[Command], name: &str) -> Option<u32> {
+    /// The id of the timer in `out` that runs for `wait`.
+    fn timer(out: &[Command], wait: Duration) -> Option<String> {
         out.iter().find_map(|c| match c {
-            Command::Timer { id, after_ms } if id == name => Some(*after_ms),
+            Command::Timer { id, after_ms } if u128::from(*after_ms) == wait.as_millis() => {
+                Some(id.clone())
+            }
             _ => None,
         })
     }
 
-    fn fire(t: &mut Intiface, name: &str) -> Vec<Command> {
+    fn fire(t: &mut Module, name: &str) -> Vec<Command> {
         t.handle(Event::Timer {
             id: name.into(),
             at_ms: 0,
@@ -656,16 +586,20 @@ mod tests {
         serde_json::json!([{"DeviceList": {"Id": 0, "Devices": devices}}]).to_string()
     }
 
-    /// Started, its limit read, the socket answered, `devices` connected.
-    fn connected(devices: &[(u32, &str)]) -> (Intiface, u64) {
-        let mut t = Intiface::default();
+    /// An extension that is connected and has these devices.
+    fn connected(devices: &[(u32, &str)]) -> (Module, u64) {
+        let mut t = Module::default();
         let out = t.handle(Event::Start);
-        let socket = opened(&out).expect("it looks for the server at once");
+        let socket = opened(&out).expect("it looks for the server right away");
         t.handle(Event::Loaded {
             key: K_LIMIT.into(),
             value: None,
         });
-        let out = t.handle(Event::Opened { id: socket });
+        let out = t.handle(Event::Opened {
+            id: socket,
+            answer: None,
+            certificate: None,
+        });
         assert!(sent(&out)[0].contains("\"ProtocolVersionMajor\":4"));
         t.handle(text(
             socket,
@@ -675,7 +609,7 @@ mod tests {
         (t, socket)
     }
 
-    fn vibrate(t: &mut Intiface, call: u64, intensity: f64, seconds: f64) -> Vec<Command> {
+    fn vibrate(t: &mut Module, call: u64, intensity: f64, seconds: f64) -> Vec<Command> {
         t.handle(Event::Call {
             id: call,
             method: "vibrate".into(),
@@ -690,9 +624,9 @@ mod tests {
 
     #[test]
     fn its_manifest_is_one_the_client_accepts() {
-        let manifest = Intiface::default().manifest();
+        let manifest = Module::default().manifest();
         assert_eq!(manifest.validate(), Ok(()));
-        // The script editor's hover says what each one is for.
+        // The script editor shows it on hover.
         let ns = manifest.namespace.expect("a namespace");
         let bare: Vec<&str> = ns
             .fields
@@ -705,26 +639,30 @@ mod tests {
         assert!(bare.is_empty(), "no summary: {bare:?}");
     }
 
-    /// A drive has a length, ended here: the protocol would let it run for ever.
+    /// The protocol has no duration, so the extension has to stop the device.
     #[test]
     fn a_drive_holds_for_its_time_then_stops_and_answers() {
         let (mut t, _) = connected(&[(0, "Hush")]);
         let out = vibrate(&mut t, 7, 0.5, 3.0);
         assert_eq!(values(&out), [10], "half of the device's twenty steps");
-        assert_eq!(timer(&out, "drive-7"), Some(3000));
+        let time = timer(&out, Duration::from_millis(3000)).expect("it has a length");
         assert_eq!(replied(&out, 7), None, "a coroutine answers when it ends");
 
-        let out = fire(&mut t, "drive-7");
+        let out = fire(&mut t, &time);
         assert_eq!(values(&out), [0]);
         assert_eq!(replied(&out, 7), Some(true));
     }
 
     #[test]
     fn nothing_runs_before_the_limit_is_read_or_without_a_device() {
-        let mut t = Intiface::default();
+        let mut t = Module::default();
         let out = t.handle(Event::Start);
         let socket = opened(&out).unwrap();
-        t.handle(Event::Opened { id: socket });
+        t.handle(Event::Opened {
+            id: socket,
+            answer: None,
+            certificate: None,
+        });
         t.handle(text(socket, r#"[{"ServerInfo":{"Id":1,"MaxPingTime":0}}]"#));
         t.handle(text(socket, &device_list(&[(0, "Hush")])));
         let out = vibrate(&mut t, 1, 1.0, 1.0);
@@ -736,9 +674,10 @@ mod tests {
         assert_eq!(replied(&out, 2), Some(false));
     }
 
-    /// A person's limit holds whoever asks, and lowering it reaches what runs.
+    /// The limit applies to every caller, and lowering it applies to what is
+    /// running.
     #[test]
-    fn the_persons_limit_holds_and_a_lower_one_reaches_what_runs() {
+    fn the_limit_applies_to_new_and_running_calls() {
         let (mut t, _) = connected(&[(0, "Hush")]);
         let out = t.handle(Event::Ui {
             page: PAGE.into(),
@@ -750,7 +689,7 @@ mod tests {
         assert!(out.iter().any(|c| matches!(c, Command::Store { key, value }
             if key == K_LIMIT && value == "0.5")));
         let out = vibrate(&mut t, 1, 1.0, 10.0);
-        assert_eq!(values(&out), [10], "a full ask, held to the limit");
+        assert_eq!(values(&out), [10], "full strength is lowered to the limit");
         let out = t.handle(Event::Ui {
             page: PAGE.into(),
             event: UiEvent::Number {
@@ -758,36 +697,44 @@ mod tests {
                 value: 0.25,
             },
         });
-        assert_eq!(values(&out), [5], "without waiting for the next ask");
+        assert_eq!(values(&out), [5], "a lower limit applies right away");
     }
 
     #[test]
     fn a_stored_limit_is_read_back() {
-        let mut t = Intiface::default();
+        let mut t = Module::default();
         t.handle(Event::Start);
         t.handle(Event::Loaded {
             key: K_LIMIT.into(),
             value: Some("0.3".into()),
         });
-        assert_eq!(t.limit, Some(0.3));
+        assert_eq!(t.cx().with(|s| s.limit), Some(0.3));
     }
 
     #[test]
     fn a_cancelled_flow_stops_its_output_and_doesnt_answer() {
         let (mut t, _) = connected(&[(0, "Hush")]);
-        vibrate(&mut t, 7, 0.5, 30.0);
+        let time = timer(
+            &vibrate(&mut t, 7, 0.5, 30.0),
+            Duration::from_millis(30_000),
+        )
+        .unwrap();
         let out = t.handle(Event::Cancel { id: 7 });
         assert_eq!(values(&out), [0]);
         assert_eq!(replied(&out, 7), None);
         assert!(out
             .iter()
-            .any(|c| matches!(c, Command::CancelTimer { id } if id == "drive-7")));
+            .any(|c| matches!(c, Command::CancelTimer { id } if *id == time)));
     }
 
     #[test]
-    fn stop_stops_everything_on_the_servers_word_and_answers_every_call() {
+    fn stop_stops_every_device_and_answers_every_call() {
         let (mut t, _) = connected(&[(0, "Hush"), (1, "Lush")]);
-        vibrate(&mut t, 1, 1.0, 30.0);
+        let time = timer(
+            &vibrate(&mut t, 1, 1.0, 30.0),
+            Duration::from_millis(30_000),
+        )
+        .unwrap();
         let out = t.handle(Event::Call {
             id: 2,
             method: "stop".into(),
@@ -795,10 +742,10 @@ mod tests {
             from: None,
         });
         assert!(sent(&out)[0].contains("StopCmd"));
-        assert_eq!(replied(&out, 1), Some(false), "it didn't run its time");
+        assert_eq!(replied(&out, 1), Some(false), "its time wasn't up");
         assert_eq!(replied(&out, 2), Some(true));
         assert_eq!(
-            fire(&mut t, "drive-1")
+            fire(&mut t, &time)
                 .iter()
                 .filter(|c| matches!(c, Command::Reply { .. }))
                 .count(),
@@ -806,16 +753,24 @@ mod tests {
         );
     }
 
-    /// An output has one holder, so a timer left over can't stop what took over.
+    /// The timer of a call that was taken over doesn't stop the new one.
     #[test]
-    fn whoever_asked_last_holds_an_output() {
+    fn the_last_call_takes_over_an_output() {
         let (mut t, _) = connected(&[(0, "Hush")]);
-        vibrate(&mut t, 1, 0.5, 30.0);
+        let time = timer(
+            &vibrate(&mut t, 1, 0.5, 30.0),
+            Duration::from_millis(30_000),
+        )
+        .unwrap();
         let out = vibrate(&mut t, 2, 1.0, 30.0);
         assert_eq!(values(&out), [20]);
         assert_eq!(replied(&out, 1), Some(false));
-        let out = fire(&mut t, "drive-1");
-        assert_eq!(values(&out), [0; 0], "the old timer stops nothing now");
+        let out = fire(&mut t, &time);
+        assert_eq!(
+            values(&out),
+            [0; 0],
+            "the old timer doesn't stop the new call"
+        );
     }
 
     #[test]
@@ -846,8 +801,8 @@ mod tests {
         assert_eq!(replied(&out, 2), Some(false));
     }
 
-    /// The server stops every device when the socket goes, so a drive ends with
-    /// it, and looking again waits longer each time until a server answers.
+    /// The server stops every device when the connection closes, so calls end
+    /// with it. The wait before connecting again grows.
     #[test]
     fn a_lost_socket_ends_every_drive_and_looks_again_with_a_growing_wait() {
         let (mut t, socket) = connected(&[(0, "Hush")]);
@@ -855,79 +810,101 @@ mod tests {
         let out = t.handle(Event::Closed {
             id: socket,
             error: None,
+            close: None,
         });
         assert_eq!(replied(&out, 1), Some(false));
-        assert_eq!(timer(&out, "retry"), Some(RETRY_MS));
+        assert!(out.contains(&Command::Log {
+            text: "Disconnected".into()
+        }));
+        let retry = timer(&out, RETRY).expect("it waits");
         assert_eq!(opened(&out), None);
         assert_eq!(
             line(&out),
             Some((Tone::Waiting, "Connecting".to_owned())),
-            "one that was there is on its way back"
+            "it was connected before, so it connects again"
         );
-        let out = fire(&mut t, "retry");
+        let out = fire(&mut t, &retry);
         let again = opened(&out).expect("it looks again");
         let out = t.handle(Event::Closed {
             id: again,
             error: Some("refused".into()),
+            close: None,
         });
-        assert_eq!(timer(&out, "retry"), Some(RETRY_MS * 2));
+        assert!(timer(&out, RETRY * 2).is_some());
     }
 
     #[test]
     fn a_server_that_isnt_there_is_quiet_and_never_an_error() {
-        let mut t = Intiface::default();
+        let mut t = Module::default();
         let out = t.handle(Event::Start);
         let out = t.handle(Event::Closed {
             id: opened(&out).unwrap(),
             error: Some("connection refused".into()),
+            close: None,
         });
         assert_eq!(line(&out), Some((Tone::Idle, "Not running".to_owned())));
-        assert_eq!(t.error, None);
+        assert_eq!(t.cx().with(|s| s.error.clone()), None);
     }
 
-    /// A list replaces the last, and an index a device left may be another's.
+    /// The server can reuse an index for another device.
     #[test]
     fn a_device_leaving_ends_its_drive_and_its_index_coming_back_isnt_driven() {
         let (mut t, socket) = connected(&[(0, "Hush"), (1, "Lush")]);
         vibrate(&mut t, 1, 1.0, 30.0);
         let out = t.handle(text(socket, &device_list(&[(1, "Lush")])));
-        assert_eq!(replied(&out, 1), None, "it still holds the other");
+        assert_eq!(replied(&out, 1), None, "it still has the other device");
         let out = t.handle(text(socket, &device_list(&[(0, "Edge"), (1, "Other")])));
         assert_eq!(
             replied(&out, 1),
             Some(false),
-            "neither is what it was holding"
+            "neither device is the one it had"
         );
-        assert_eq!(t.drives.len(), 0);
+        assert_eq!(t.cx().with(|s| s.drives.len()), 0);
     }
 
     #[test]
     fn it_pings_inside_a_servers_limit_and_not_when_it_has_none() {
-        let mut t = Intiface::default();
+        let mut t = Module::default();
         let out = t.handle(Event::Start);
         let socket = opened(&out).unwrap();
-        t.handle(Event::Opened { id: socket });
+        t.handle(Event::Opened {
+            id: socket,
+            answer: None,
+            certificate: None,
+        });
         let out = t.handle(text(
             socket,
             r#"[{"ServerInfo":{"Id":1,"MaxPingTime":3000}}]"#,
         ));
-        assert_eq!(timer(&out, "ping"), Some(1000));
-        let out = fire(&mut t, "ping");
+        let ping = timer(&out, Duration::from_millis(1000)).expect("a third of the limit");
+        let out = fire(&mut t, &ping);
         assert!(sent(&out)[0].contains("Ping"));
-        assert_eq!(timer(&out, "ping"), Some(1000));
+        assert!(timer(&out, Duration::from_millis(1000)).is_some());
 
-        let (t, _) = connected(&[]);
-        assert_eq!(t.max_ping_ms, 0);
-    }
-
-    /// Refused at the greeting is about this client, so asking again would meet
-    /// the same answer until the person acts.
-    #[test]
-    fn a_refused_greeting_holds_until_reconnect_and_never_loops() {
-        let mut t = Intiface::default();
+        let mut t = Module::default();
         let out = t.handle(Event::Start);
         let socket = opened(&out).unwrap();
-        t.handle(Event::Opened { id: socket });
+        t.handle(Event::Opened {
+            id: socket,
+            answer: None,
+            certificate: None,
+        });
+        let out = t.handle(text(socket, r#"[{"ServerInfo":{"Id":1,"MaxPingTime":0}}]"#));
+        let waits = |c: &Command| matches!(c, Command::Timer { .. });
+        assert!(!out.iter().any(waits), "no limit, no ping");
+    }
+
+    /// Trying again would get the same answer.
+    #[test]
+    fn a_refused_greeting_holds_until_reconnect_and_never_loops() {
+        let mut t = Module::default();
+        let out = t.handle(Event::Start);
+        let socket = opened(&out).unwrap();
+        t.handle(Event::Opened {
+            id: socket,
+            answer: None,
+            certificate: None,
+        });
         let out = t.handle(text(
             socket,
             r#"[{"Error":{"Id":1,"ErrorCode":1,"ErrorMessage":"Spec too new"}}]"#,
@@ -936,42 +913,50 @@ mod tests {
             line(&out),
             Some((Tone::Bad, "Refused this client".to_owned()))
         );
-        assert_eq!(timer(&out, "retry"), None);
-        assert_eq!(opened(&fire(&mut t, "retry")), None);
+        let logged = Command::Log {
+            text: "Spec too new".into(),
+        };
+        assert!(out.contains(&logged));
+        let asks = |c: &Command| matches!(c, Command::Timer { .. } | Command::Open { .. });
+        assert!(!out.iter().any(asks), "it doesn't connect again");
         let out = t.handle(Event::Ui {
             page: PAGE.into(),
             event: UiEvent::Pressed {
                 id: "reconnect".into(),
             },
         });
-        assert!(opened(&out).is_some(), "the person asked again");
+        assert!(opened(&out).is_some(), "the user asked again");
     }
 
     #[test]
     fn a_server_that_never_greets_is_closed_and_looked_for_again() {
-        let mut t = Intiface::default();
+        let mut t = Module::default();
         let out = t.handle(Event::Start);
         let socket = opened(&out).unwrap();
-        let out = t.handle(Event::Opened { id: socket });
-        assert_eq!(timer(&out, "greeting"), Some(GREETING_MS));
-        let out = fire(&mut t, "greeting");
+        let out = t.handle(Event::Opened {
+            id: socket,
+            answer: None,
+            certificate: None,
+        });
+        let greeting = timer(&out, GREETING).expect("it waits so long");
+        let out = fire(&mut t, &greeting);
         assert!(out
             .iter()
             .any(|c| matches!(c, Command::Close { id } if *id == socket)));
-        assert_eq!(timer(&out, "retry"), Some(RETRY_MS));
+        assert!(timer(&out, RETRY).is_some());
     }
 
     #[test]
     fn a_frame_from_another_socket_changes_nothing() {
         let (mut t, socket) = connected(&[(0, "Hush")]);
         t.handle(text(socket + 99, &device_list(&[])));
-        assert_eq!(t.devices.len(), 1);
+        assert_eq!(t.cx().with(|s| s.devices.len()), 1);
     }
 
     #[test]
     fn connected_needs_a_device_and_says_so() {
         let (mut t, socket) = connected(&[]);
-        assert_eq!(t.state(), State::Waiting);
+        assert_eq!(t.cx().with(|s| s.state()), State::Waiting);
         let out = t.handle(text(socket, &device_list(&[(0, "Hush")])));
         assert_eq!(line(&out), Some((Tone::Good, "Connected".to_owned())));
         assert!(out

@@ -1,37 +1,38 @@
 # template
 
-A starting point for an extension. One namespace, one page, one action, one condition, one stored value, one writable field, and tests. Copy the directory, rename it, build.
+A small extension to copy. It counts (that's really all it does). Scripts can call `@TEMPLATE.add(5)` and read `@TEMPLATE.count`, and its page has a button to reset the count.
+
+## Start from it
+
+1. Copy it: `cp -r template extensions/my_extension`
+2. Set `name`, `authors` and `description` in `extensions/my_extension/Cargo.toml`.
+3. Rename the namespace `TEMPLATE` and the page's title in `src/lib.rs`.
+4. Write your page for the script docs in `src/docs.md`.
+
+Then build and test it:
 
 ```bash
-cp -r template extensions/mine
+cargo wasm -p my_extension
+cargo test -p my_extension
 ```
 
-Rename in this order: `Cargo.toml`'s `name`, the `[workspace] members` entry, `Manifest.name`, `Manifest.author` (`"your name"` is a placeholder), the namespace `TEMPLATE`, and `PAGE`. Then build and test with the new crate name:
+In the client, install `target/wasm32-unknown-unknown/release/my_extension.wasm`. After your next build, press the reload button in its row.
 
-```bash
-cargo wasm -p mine
-cargo test -p mine
-```
+## What to look at
 
-Publishing is a choice. Add the metadata block to the crate's `Cargo.toml` and the index tool picks it up. Without it, the crate builds and tests like any other and never enters a release.
+| In `src/lib.rs` | You'll see how to |
+|---|---|
+| `manifest` | declare fields, a method, a signal, an action, a condition and a page |
+| `start` | load a stored value |
+| `event` | answer a script, accept a value it sets, and react to a button and a switch |
+| `publish` | update the fields and the page |
+| `tests` | test it without the client |
 
-```toml
-[package.metadata.vrc-we]
-index = true
-```
-
-## What it shows
-
-- A `Manifest` with the smallest useful surface: one namespace, two fields, one method, one action, one condition, one page, no network and no secrets.
-- `Extension::handle` as a match over `Event`. `Start` loads what it kept, `Call` answers, `Ui` reacts to its page.
-- `Command::Field` publishes a value a rule can read. `Command::Signal` fires one. `Command::Store` keeps state across restarts. `Command::Page` draws the page.
-- A `Toggle` whose value comes back as `UiEvent::Toggled`, next to a `Button` that only sends. Both directions of the view protocol are visible.
-- Tests that drive the module as events and assert the commands. No client, no wasm, no runtime.
+The [guide](../sdk/GUIDE.md) covers the rest, like connections and devices.
 
 ## Terms
 
-An extension may name terms the person accepts before installing it. Declare them in the manifest, either as a
-page or as text:
+If users need to accept terms before installing your extension, add them to the manifest:
 
 ```rust
 terms: Some(Terms {
@@ -41,13 +42,6 @@ terms: Some(Terms {
 }),
 ```
 
-Choose the URL, then keep it. Point at your own terms page when you publish one; otherwise point at the terms of
-the service your extension calls, which is what the person is really agreeing to. One stable address, no query
-string that changes between releases, and https only: the client refuses anything else.
+You can also link to the terms of the service you use, or write a short text in `inline` and leave out `url`.
 
-Inline text, `inline`, travels inside the module and needs no network round trip. It is capped at 16 KiB, and it
-freezes with the release, so a legal wording change costs a new version. A URL costs nothing to fix, which is why
-the template shows that form.
-
-The client shows the terms before the grants, records the hash of what it showed, and shows them again when the
-hash changes, so the text a person accepted is the text they can prove they accepted.
+The client never downloads the link, so it can't tell when that page changes. To ask everyone again, put the new text's SHA-256 in `sha256` and release a new version.

@@ -1,4 +1,4 @@
-//! What it keeps: tracks, positions, names and the store.
+//! The library: tracks, positions, names and the store.
 use super::support::*;
 use crate::library::clean_name;
 use crate::widgets::UNREADABLE;
@@ -119,13 +119,16 @@ fn an_unreadable_library_shows_a_note_and_saves_nothing() {
         value: Some("{not an index".into()),
     });
     assert!(cam.unreadable);
-    assert!(stored(&out).is_empty(), "nothing written over it");
+    assert!(
+        stored(&out).is_empty(),
+        "the stored library isn't overwritten"
+    );
     let page = shown(&cam, false);
     assert!(page.contains(&UNREADABLE.to_owned()), "{page:?}");
     assert!(page.contains(&"library_reset".to_owned()), "{page:?}");
     let mut into = Vec::new();
     cam.add_key(&mut into);
-    assert!(cam.tracks.is_empty(), "no track is made over it");
+    assert!(cam.tracks.is_empty(), "no track is added");
     assert!(stored(&into).is_empty());
     let out = cam.handle(press("library_reset"));
     assert!(!cam.unreadable);
@@ -216,7 +219,11 @@ fn an_import_reuses_an_identical_item_and_numbers_a_taken_name() {
         })
     };
     let (same, _) = import(&mut cam, 1, TRACKS, "Spin", steps_value(&[FORWARD]));
-    assert_eq!(same, item("track_0", "Orbit"), "identical steps: ours");
+    assert_eq!(
+        same,
+        item("track_0", "Orbit"),
+        "identical steps reuse the track"
+    );
     let (other, out) = import(
         &mut cam,
         2,
@@ -227,7 +234,11 @@ fn an_import_reuses_an_identical_item_and_numbers_a_taken_name() {
     assert_eq!(other, item("track_1", "Orbit (2)"));
     assert_eq!(cam.tracks[1].steps, [FORWARD, FORWARD]);
     assert!(stored(&out).iter().any(|(k, _)| k == "track_1"));
-    assert_eq!(cam.track, Some(0), "an import doesn't change the choice");
+    assert_eq!(
+        cam.track,
+        Some(0),
+        "an import doesn't change the selected track"
+    );
     let (again, _) = import(
         &mut cam,
         3,
@@ -235,7 +246,7 @@ fn an_import_reuses_an_identical_item_and_numbers_a_taken_name() {
         "Orbit",
         steps_value(&[FORWARD, FORWARD]),
     );
-    assert_eq!(again, other, "a re-sent track lands on the first import");
+    assert_eq!(again, other, "a track sent again reuses the first import");
     let long = "L".repeat(NAME_MAX + 10);
     let (cut, _) = import(&mut cam, 4, TRACKS, &long, steps_value(&[]));
     assert_eq!(cut, item("track_2", &"L".repeat(NAME_MAX)));
@@ -260,6 +271,6 @@ fn positions_saved_before_keys_get_keys_when_they_load() {
         stored(&out)
             .iter()
             .any(|(k, v)| k == LIBRARY_KEY && v.contains("pos_2")),
-        "kept, so the keys hold"
+        "the new keys are stored"
     );
 }

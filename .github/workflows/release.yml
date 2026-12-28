@@ -20,10 +20,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - run: cargo run -p index --locked -- --name vrc-we-extensions --out dist
-      # What the release is, checked as one thing: the tag is the version of
-      # every module it ships, and every module is the size and hash the
-      # index promises.
+      - run: cargo run -p index --locked -- --out dist
+      # The tag must match every module's version, and every module its size
+      # and hash in the index.
       - name: the release matches its index
         run: |
           python3 - <<'PY'
@@ -31,7 +30,8 @@ jobs:
           dist = pathlib.Path("dist")
           index = json.loads((dist / "index.json").read_text())
           assert index["format"] == 1, index["format"]
-          assert index["name"] == "vrc-we-extensions", index["name"]
+          owner, repository = os.environ["GITHUB_REPOSITORY"].split("/")
+          assert index["name"] in (owner, repository), index["name"]
           assert index["extensions"], "an index of nothing"
           tag = os.environ["GITHUB_REF_NAME"]
           for entry in index["extensions"]:
@@ -44,12 +44,10 @@ jobs:
                   f"{entry['name']} is {entry['version']}, the tag is {tag}")
           print(f'{len(index["extensions"])} extension(s) at {tag}')
           PY
-      # Every module embeds the SDK and its dependencies, so the release carries
-      # their licence texts beside the modules' own.
-      - name: the release carries its licences and notices
+      # Every module embeds the SDK and its dependencies.
+      - name: the release carries its licenses and notices
         run: cp LICENSE dist/LICENSE && cp sdk/LICENSE dist/LICENSE-SDK && cp THIRD-PARTY-NOTICES.txt dist/
-      # A re-run replaces the release rather than adding to its body, so the
-      # generated notes never stack on the last ones.
+      # A re-run replaces the release.
       - name: drop the release this tag already has
         run: gh release delete "$GITHUB_REF_NAME" --yes --cleanup-tag=false || true
         env:

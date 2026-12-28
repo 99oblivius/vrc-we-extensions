@@ -1,6 +1,6 @@
 //! VRChat's user camera (`/usercamera/*`) as `@CAMERA`.
 //!
-//! `Pose` carries x, y, z, then pitch, yaw and roll in degrees. The rotation is
+//! `Pose` is x, y, z, then pitch, yaw and roll in degrees. The rotation is
 //! extrinsic: roll, then pitch, then yaw. `move_local` and `turn_local` are
 //! relative to the camera, `move_world` and `turn_world` to the world's axes.
 //!
@@ -114,7 +114,7 @@ pub(crate) const SLIDERS: [(&str, &str, &str, f64, f64, f64, &str); 14] = [
         0.0,
         360.0,
         120.0,
-        "Green screen colour's hue",
+        "Green screen color's hue",
     ),
     (
         "saturation",
@@ -123,7 +123,7 @@ pub(crate) const SLIDERS: [(&str, &str, &str, f64, f64, f64, &str); 14] = [
         0.0,
         100.0,
         100.0,
-        "Green screen colour's saturation",
+        "Green screen color's saturation",
     ),
     (
         "lightness",
@@ -132,7 +132,7 @@ pub(crate) const SLIDERS: [(&str, &str, &str, f64, f64, f64, &str); 14] = [
         0.0,
         100.0,
         50.0,
-        "Green screen colour's lightness",
+        "Green screen color's lightness",
     ),
     (
         "look_at_me_x_offset",
@@ -335,7 +335,7 @@ pub(crate) const TOGGLES: [(&str, &str, &str, bool, &str); 18] = [
         "OrientationIsLandscape",
         "Landscape",
         true,
-        "Landscape, not portrait",
+        "Takes landscape photos",
     ),
 ];
 
@@ -397,45 +397,25 @@ pub(crate) const NAME_MAX: usize = 64;
 pub(crate) const NAME_TAKEN: &str = "That name is taken or empty.";
 pub(crate) const OPEN_FIRST: &str = "Open the camera in VRChat first.";
 pub(crate) const MOVE_FIRST: &str =
-    "Move the camera in VRChat once: VRChat tells where it is only as it moves.";
+    "Move the camera in VRChat once. VRChat only reports where it is when it moves.";
 pub(crate) const CHOOSE_KEY: &str = "Choose a key of a track first.";
 
 fn number(v: &Value) -> f32 {
-    match v {
-        Value::Number(n) => *n as f32,
-        _ => 0.0,
-    }
+    v.as_f64().unwrap_or_default() as f32
 }
 
-fn arg_f32(arg: &OscArg) -> Option<f32> {
-    match arg {
-        OscArg::Float(f) => Some(*f),
-        OscArg::Int(i) => Some(*i as f32),
-        _ => None,
-    }
-}
-
+/// A switch, which can also be sent as a number.
 fn arg_bool(arg: &OscArg) -> Option<bool> {
-    match arg {
-        OscArg::Bool(b) => Some(*b),
-        OscArg::Int(i) => Some(*i != 0),
-        OscArg::Float(f) => Some(*f != 0.0),
-        OscArg::Text(_) => None,
-    }
+    arg.as_bool().or_else(|| arg.as_f32().map(|n| n != 0.0))
 }
 
 /// The numbers of a map at `keys`, a missing key 0, or those of a list in
 /// order, as an earlier version sent them.
 fn numbers_of(value: &Value, keys: &[&str]) -> Option<Vec<f32>> {
     match value {
-        Value::Map(entries) => Some(
+        Value::Map(_) => Some(
             keys.iter()
-                .map(|k| {
-                    entries
-                        .iter()
-                        .find(|(key, _)| key == k)
-                        .map_or(0.0, |(_, v)| number(v))
-                })
+                .map(|k| value.get(k).map_or(0.0, number))
                 .collect(),
         ),
         Value::List(v) => Some(v.iter().map(number).collect()),
@@ -448,7 +428,7 @@ fn map_of(keys: &[&str], numbers: &[f32]) -> Value {
     Value::Map(
         keys.iter()
             .zip(numbers)
-            .map(|(k, n)| ((*k).to_owned(), Value::Number(f64::from(*n))))
+            .map(|(k, n)| ((*k).to_owned(), (*n).into()))
             .collect(),
     )
 }
@@ -456,9 +436,7 @@ fn map_of(keys: &[&str], numbers: &[f32]) -> Value {
 /// Reads a path passed by a script, which the client has checked against its
 /// shape.
 pub(crate) fn steps_of(value: &Value) -> Vec<Step> {
-    let Value::List(items) = value else {
-        return Vec::new();
-    };
+    let items = value.as_list().unwrap_or_default();
     items
         .iter()
         .filter_map(|item| step_of(&numbers_of(item, &STEP_KEYS)?))
@@ -473,6 +451,14 @@ pub(crate) fn pose_value(value: &Value) -> Option<[f32; 6]> {
 /// A pose as a map keyed by [`POSE_FIELDS`].
 pub(crate) fn pose_map(pose: &[f32; 6]) -> Value {
     map_of(&POSE_FIELDS, pose)
+}
+
+/// The OSC message that moves VRChat's camera to `pose`.
+fn pose_message(pose: &[f32; 6]) -> Command {
+    Command::Osc(OscMessage {
+        addr: POSE.to_owned(),
+        args: pose.iter().map(|v| (*v).into()).collect(),
+    })
 }
 
 /// `steps` as a value: a map of the first [`WIRE`] numbers of each.
@@ -586,7 +572,7 @@ pub struct Camera {
     plays: Vec<Play>,
     /// The directions being flown in.
     flying: Vec<Fly>,
-    /// The flying speeds in metres and degrees per second.
+    /// The flying speeds in meters and degrees per second.
     move_speed: f32,
     turn_speed: f32,
     /// Whether flying is relative to the camera instead of level.
@@ -697,7 +683,7 @@ impl Camera {
                 if self.published.is_none_or(|old| old[i] != pose[i]) {
                     out.push(Command::Field {
                         name: (*name).to_owned(),
-                        value: Value::Number(f64::from(pose[i])),
+                        value: pose[i].into(),
                     });
                 }
             }
@@ -706,7 +692,7 @@ impl Camera {
         self.pose = pose;
     }
 
-    /// Moves the camera to `pose`: at once, or over time while smoothing. Its
+    /// Moves the camera to `pose`: right away, or over time while smoothing. Its
     /// angles are continuous ([`continuing`]).
     fn send_pose(&mut self, pose: [f32; 6], out: &mut Vec<Command>) {
         let before = self.pose;
@@ -721,7 +707,7 @@ impl Camera {
         }
     }
 
-    /// Sends `pose` to VRChat if linked: at once, or with the next pose tick
+    /// Sends `pose` to VRChat if linked: right away, or with the next pose tick
     /// while the clock runs. VRChat's own smoothing is switched off if this
     /// smooths instead.
     fn transmit(&mut self, pose: [f32; 6], out: &mut Vec<Command>) {
@@ -746,10 +732,7 @@ impl Camera {
             self.overriding = true;
             Self::osc_out(&format!("{ROOT}SmoothMovement"), OscArg::Bool(false), out);
         }
-        out.push(Command::Osc(OscMessage {
-            addr: POSE.to_owned(),
-            args: pose.iter().map(|v| OscArg::Float(*v)).collect(),
-        }));
+        out.push(pose_message(&pose));
         out.push(Command::Timer {
             id: SETTLE.to_owned(),
             after_ms: SETTLE_MS,
@@ -758,7 +741,7 @@ impl Camera {
         self.reported = None;
     }
 
-    /// Advances smoothing by `dt` seconds. It ends at the pose, or at once when
+    /// Advances smoothing by `dt` seconds. It ends at the pose, or right away when
     /// smoothing is switched off.
     pub(crate) fn follow_step(&mut self, dt: f32, out: &mut Vec<Command>) {
         let Some(mut f) = self.follow.take() else {
@@ -789,7 +772,7 @@ impl Camera {
             .then(|| 1.0 / (scale * strength.max(0.01).powf(power)))
     }
 
-    /// Moves the camera to `pose` at once, even while smoothing.
+    /// Moves the camera to `pose` right away, even while smoothing.
     pub(crate) fn jump_pose(&mut self, pose: [f32; 6], out: &mut Vec<Command>) {
         let pose = continuing(&self.pose, pose);
         self.set_pose(pose, out);
@@ -896,7 +879,7 @@ impl Camera {
         });
     }
 
-    /// Handles VRChat's report of a setting: at once, or when it has settled.
+    /// Handles VRChat's report of a setting: right away, or when it has settled.
     fn reported_setting(&mut self, setting: Setting, v: f32, out: &mut Vec<Command>) {
         match self.settings_sent.iter_mut().find(|(s, _)| *s == setting) {
             Some((_, report)) => *report = Some(v),
@@ -928,7 +911,7 @@ impl Camera {
         if self.mode != Some(mode) {
             out.push(Command::Field {
                 name: "mode".to_owned(),
-                value: Value::Number(f64::from(mode)),
+                value: mode.into(),
             });
         }
         self.mode = Some(mode);
@@ -965,29 +948,26 @@ impl Camera {
     fn slider_field(i: usize, value: f32) -> Command {
         Command::Field {
             name: SLIDERS[i].0.to_owned(),
-            value: Value::Number(f64::from(value)),
+            value: value.into(),
         }
     }
 
     fn toggle_field(i: usize, value: bool) -> Command {
         Command::Field {
             name: TOGGLES[i].0.to_owned(),
-            value: Value::Bool(value),
+            value: value.into(),
         }
     }
 
     fn osc_out(addr: &str, arg: OscArg, out: &mut Vec<Command>) {
-        out.push(Command::Osc(OscMessage {
-            addr: addr.to_owned(),
-            args: vec![arg],
-        }));
+        out.push(Command::Osc(OscMessage::new(addr, arg)));
     }
 
     fn on_osc(&mut self, msg: OscMessage, out: &mut Vec<Command>) {
         let first = msg.args.first();
         match msg.addr.as_str() {
             POSE => {
-                let values: Vec<f32> = msg.args.iter().filter_map(arg_f32).collect();
+                let values: Vec<f32> = msg.args.iter().filter_map(OscArg::as_f32).collect();
                 if let Ok(pose) = <[f32; 6]>::try_from(values) {
                     self.linked = true;
                     match self.settling {
@@ -997,7 +977,7 @@ impl Camera {
                 }
             }
             MODE => {
-                if let Some(mode) = first.and_then(arg_f32) {
+                if let Some(mode) = first.and_then(OscArg::as_f32) {
                     self.set_mode(mode.round() as i32, out);
                     if mode.round() as i32 == 0 {
                         self.linked = false;
@@ -1011,7 +991,7 @@ impl Camera {
                     return;
                 };
                 if let Some(i) = SLIDERS.iter().position(|s| s.1 == name) {
-                    if let Some(v) = first.and_then(arg_f32) {
+                    if let Some(v) = first.and_then(OscArg::as_f32) {
                         self.reported_setting(Setting::Slider(i), v, out);
                     }
                 } else if let Some(i) = TOGGLES.iter().position(|t| t.1 == name) {
@@ -1072,10 +1052,7 @@ impl Camera {
         out: &mut Vec<Command>,
     ) {
         let arg = |i: usize| args.get(i).map_or(0.0, number);
-        let name = match args.first() {
-            Some(Value::Text(t)) => t.as_str(),
-            _ => "",
-        };
+        let name = args.first().and_then(Value::as_str).unwrap_or_default();
         let by = Vec3::new(arg(0), arg(1), arg(2));
         let turn = euler(arg(0), arg(1), arg(2));
         let mut reply = Value::None;
@@ -1215,10 +1192,7 @@ impl Extension for Camera {
                         OscArg::Bool(true),
                         &mut out,
                     );
-                    out.push(Command::Osc(OscMessage {
-                        addr: POSE.to_owned(),
-                        args: self.pose.iter().map(|v| OscArg::Float(*v)).collect(),
-                    }));
+                    out.push(pose_message(&self.pose));
                 }
                 if let Some(pose) = self.reported.take() {
                     self.set_pose(pose, &mut out);

@@ -1,17 +1,11 @@
-//! A starting point for an extension: a counter scripts read as
-//! `@TEMPLATE.count` and add to with `@TEMPLATE.add(n)`, kept in the
-//! extension's store across runs, and a page that shows it, resets it and
-//! holds one switch.
+//! A counter to copy and start from.
 //!
-//! Build: `cargo wasm -p template`. Install the module from the client's
-//! Extensions window (Settings → Extensions → Install from file).
+//! Scripts read `@TEMPLATE.count` and call `@TEMPLATE.add(n)`. The count is
+//! kept when the client restarts, and a page shows it.
 
-use vrc_we_sdk::{
-    col, Action, Button, Command, Condition, Does, Event, Extension, Field, Manifest, Method,
-    Namespace, Page, Param, Range, Shape, Signal, Toggle, UiEvent, Value,
-};
+use vrc_we_sdk::prelude::*;
 
-vrc_we_sdk::export!(Template);
+vrc_we_sdk::export!(Tasks<Template>);
 
 const PAGE: &str = "template";
 const COUNT: &str = "count";
@@ -19,176 +13,100 @@ const COUNT: &str = "count";
 #[derive(Default)]
 pub struct Template {
     count: f64,
-    /// A switch the page owns; the client keeps nothing for it.
     armed: bool,
 }
 
 impl Template {
-    /// Everything the client and its rules see after a change: the fields, the
-    /// page, and the count kept in the store.
-    fn publish(&self) -> Vec<Command> {
-        vec![
-            Command::Field {
-                name: "count".into(),
-                value: Value::Number(self.count),
-            },
-            Command::Field {
-                name: "armed".into(),
-                value: Value::Bool(self.armed),
-            },
-            Command::Page {
-                page: PAGE.into(),
-                view: col![
-                    format!("Count: {}", self.count),
-                    Toggle::new("armed", "Armed", Some(self.armed)),
-                    Button::new("reset", "Reset"),
-                ]
-                .into(),
-            },
-            Command::Store {
-                key: COUNT.into(),
-                value: self.count.to_string(),
-            },
-        ]
+    fn set_count(&mut self, cx: &Cx<Self>, count: f64) {
+        self.count = count;
+        cx.store(COUNT, count.to_string());
     }
 }
 
-impl Extension for Template {
-    fn manifest(&self) -> Manifest {
+impl App for Template {
+    fn manifest() -> Manifest {
         Manifest {
-            name: "template".into(),
-            author: vrc_we_sdk::cargo_authors(env!("CARGO_PKG_AUTHORS")),
-            version: env!("CARGO_PKG_VERSION").into(),
-            namespace: Some(Namespace {
-                name: "TEMPLATE".into(),
-                fields: vec![
-                    Field {
-                        name: "count".into(),
-                        shape: Shape::Number(None),
-                        writable: false,
-                        shared: true,
-                        summary: "The total the adds have reached".into(),
-                    },
-                    Field {
-                        name: "armed".into(),
-                        shape: Shape::Bool,
-                        writable: true,
-                        shared: false,
-                        summary: "Whether the page's switch is on".into(),
-                    },
-                ],
-                methods: vec![Method {
-                    name: "add".into(),
-                    params: vec![Param {
-                        name: "n".into(),
-                        shape: Shape::Number(Some(Range::new(-1000.0, 1000.0))),
-                        options: None,
-                        optional: false,
-                    }],
-                    returns: Shape::Number(None),
-                    coroutine: false,
-                    moves: Vec::new(),
-                    contacts: false,
-                    summary: "Adds n to the count and gives the new count".into(),
-                }],
-                signals: vec![Signal {
-                    name: "reset".into(),
-                    label: "Count reset".into(),
-                    payload: Shape::Number(None),
-                }],
-            }),
-            osc_read: Vec::new(),
-            osc_write: Vec::new(),
-            pages: vec![Page {
-                id: PAGE.into(),
-                title: "Template".into(),
-            }],
-            actions: vec![Action {
-                label: "Add to the count".into(),
-                does: Does::Call("add".into()),
-                in_macros: true,
-            }],
-            conditions: vec![Condition {
-                label: "Count".into(),
-                field: "count".into(),
-            }],
-            secrets: Vec::new(),
-            notifies: false,
-            network: Vec::new(),
-            log_prefixes: Vec::new(),
-            contacts: false,
-            icons: Vec::new(),
-            // Terms the person reads and accepts before installing. Point at
-            // the page you keep current: your own terms when you have them,
-            // otherwise the terms of the service you call.
+            namespace: Some(
+                Namespace::new("TEMPLATE")
+                    .field(
+                        Field::new("count", Shape::number())
+                            .shared()
+                            .summary("The total the adds have reached"),
+                    )
+                    .field(
+                        Field::new("armed", Shape::Bool)
+                            .writable()
+                            .summary("Whether the page's switch is on"),
+                    )
+                    .method(
+                        Method::new("add")
+                            .param(Param::new("n", Shape::between(-1000.0, 1000.0)))
+                            .returns(Shape::number())
+                            .summary("Adds n to the count and gives the new count"),
+                    )
+                    .signal(Signal::new("reset", "Count reset").payload(Shape::number())),
+            ),
+            pages: vec![Page::new(PAGE, "Template")],
+            actions: vec![Action::call("Add to the count", "add")],
+            conditions: vec![Condition::new("Count", "count")],
+            // Uncomment if users have to accept terms first.
             // terms: Some(Terms {
             //     label: "My extension terms".into(),
             //     url: "https://example.org/terms".into(),
             //     ..Terms::default()
             // }),
-            terms: None,
-            // A line in the client's status bar (`Command::Status`).
-            status: false,
-            game: false,
-            players: false,
-            // Set in Cargo.toml, which the repository's listing reads too. Its
-            // homepage is where the extension's details link to.
-            description: env!("CARGO_PKG_DESCRIPTION").into(),
-            documentation: env!("CARGO_PKG_HOMEPAGE").into(),
-            license: env!("CARGO_PKG_LICENSE").into(),
             docs: include_str!("docs.md").into(),
+            // The name, version, author, description, homepage and license.
+            ..vrc_we_sdk::from_cargo!()
         }
     }
 
-    fn handle(&mut self, event: Event) -> Vec<Command> {
+    /// Loads the count. The page and scripts already work while it waits.
+    async fn start(cx: Cx<Self>) {
+        let saved = cx.load(COUNT).await.unwrap_or_default();
+        cx.with(|t| t.count += saved.parse().unwrap_or(0.0));
+    }
+
+    /// Handles script writes, script calls and the page.
+    fn event(&mut self, cx: &Cx<Self>, event: Event) {
         match event {
-            Event::Start => vec![Command::Load { key: COUNT.into() }],
-            Event::Loaded { value, .. } => {
-                self.count = value.and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                self.publish()
-            }
-            Event::Write { field, value } if field == "armed" => {
-                if let Value::Bool(on) = value {
-                    self.armed = on;
-                    self.publish()
-                } else {
-                    Vec::new()
-                }
-            }
+            Event::Write {
+                field,
+                value: Value::Bool(on),
+            } if field == "armed" => self.armed = on,
             Event::Call {
                 id, method, args, ..
             } if method == "add" => {
                 if let Some(Value::Number(n)) = args.first() {
-                    self.count += n;
+                    self.set_count(cx, self.count + n);
                 }
-                let mut out = self.publish();
-                out.push(Command::Reply {
-                    id,
-                    value: Value::Number(self.count),
-                });
-                out
+                cx.reply(id, self.count);
             }
             Event::Ui {
                 event: UiEvent::Toggled { id, value },
                 ..
-            } if id == "armed" => {
-                self.armed = value;
-                self.publish()
-            }
+            } if id == "armed" => self.armed = value,
             Event::Ui {
                 event: UiEvent::Pressed { id },
                 ..
             } if id == "reset" => {
-                let mut out = vec![Command::Signal {
-                    name: "reset".into(),
-                    value: Value::Number(self.count),
-                }];
-                self.count = 0.0;
-                out.extend(self.publish());
-                out
+                cx.signal("reset", self.count);
+                self.set_count(cx, 0.0);
             }
-            _ => Vec::new(),
+            _ => {}
         }
+    }
+
+    /// Shows the state. It runs after every event, and only changes are sent.
+    fn publish(&self, cx: &Cx<Self>) {
+        cx.field("count", self.count);
+        cx.field("armed", self.armed);
+        let view = col![
+            format!("Count: {}", self.count),
+            Toggle::new("armed", "Armed", Some(self.armed)),
+            Button::new("reset", "Reset"),
+        ];
+        cx.page(PAGE, view);
     }
 }
 
@@ -197,73 +115,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn its_manifest_is_one_the_client_accepts() {
-        assert_eq!(Template::default().manifest().validate(), Ok(()));
-    }
-
-    #[test]
-    fn it_counts_from_its_store_answers_a_call_and_resets() {
-        let mut t = Template::default();
-        assert_eq!(
-            t.handle(Event::Start),
-            [Command::Load { key: COUNT.into() }]
-        );
-        t.handle(Event::Loaded {
-            key: COUNT.into(),
-            value: Some("3".into()),
-        });
-        let out = t.handle(Event::Call {
+    fn adding_replies_with_the_new_count() {
+        let mut app = Tasks::<Template>::default();
+        let commands = app.handle(Event::Call {
             id: 1,
             method: "add".into(),
-            args: vec![Value::Number(2.0)],
+            args: vec![5.0.into()],
             from: None,
         });
-        assert!(out.contains(&Command::Reply {
+        assert!(commands.contains(&Command::Reply {
             id: 1,
-            value: Value::Number(5.0)
-        }));
-        let out = t.handle(Event::Ui {
-            page: PAGE.into(),
-            event: UiEvent::Pressed { id: "reset".into() },
-        });
-        assert_eq!(t.count, 0.0);
-        assert!(
-            out.contains(&Command::Signal {
-                name: "reset".into(),
-                value: Value::Number(5.0)
-            }),
-            "a reset is signalled with the count it ended"
-        );
-    }
-
-    #[test]
-    fn its_page_switch_answers_with_the_field_it_sets() {
-        let mut t = Template::default();
-        let out = t.handle(Event::Ui {
-            page: PAGE.into(),
-            event: UiEvent::Toggled {
-                id: "armed".into(),
-                value: true,
-            },
-        });
-        assert!(t.armed);
-        assert!(out.contains(&Command::Field {
-            name: "armed".into(),
-            value: Value::Bool(true)
-        }));
-    }
-
-    #[test]
-    fn a_scripts_write_sets_the_same_field() {
-        let mut t = Template::default();
-        let out = t.handle(Event::Write {
-            field: "armed".into(),
-            value: Value::Bool(true),
-        });
-        assert!(t.armed);
-        assert!(out.contains(&Command::Field {
-            name: "armed".into(),
-            value: Value::Bool(true)
+            value: 5.0.into(),
         }));
     }
 }

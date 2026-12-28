@@ -1,30 +1,32 @@
-`@INTIFACE` drives the devices connected to Intiface Central on this
-computer. Start Intiface's server first; the extension keeps looking for
-it, so the order doesn't matter.
+`@INTIFACE` vibrates the devices connected to Intiface Central on this
+computer. You can start Intiface's server before or after the client, and the
+extension connects on its own.
 
 ## Vibrating
 
-`vibrate(intensity, seconds)` runs every device at `intensity`, from 0
-to 1, for `seconds`, at most 300. Any intensity above 0 is at least the
-device's lowest step. Name one device, as the Intiface page lists it, to
-drive only that one.
+`vibrate(intensity, seconds)` vibrates every device. `intensity` goes from 0
+to 1, and `seconds` up to 300. To use one device only, add its name as shown
+on the Intiface page.
 
 ```
 run @INTIFACE.vibrate(0.5, 2)
 run @INTIFACE.vibrate(1, 0.5, "Lush 3")
 ```
 
-`vibrate` waits until its time is up and gives true. It gives false when
-it couldn't run, or when `stop` or a later call took over: a device
-follows whoever asked last. `launch` it to go on without waiting.
+The script waits until the time is up. Use `launch` to go on without waiting.
+
+If two calls use the same device, the last one takes over:
 
 ```
 launch @INTIFACE.vibrate(0.3, 10)
 wait 2s
-run @INTIFACE.vibrate(0.8, 1)    # takes over for a second
+run @INTIFACE.vibrate(0.8, 1)    # takes over, and ends after a second
 ```
 
-`stop()` stops every device at once.
+`vibrate` returns true when its time is up. It returns false if it couldn't
+run, or if `stop` or a later call ended it.
+
+`stop()` stops every device:
 
 ```
 on @stop_all is true {
@@ -32,15 +34,20 @@ on @stop_all is true {
 }
 ```
 
-## A pattern
+## Patterns
 
-A longer or changing effect is a script asking again:
+Call `vibrate` several times to make a pattern:
 
 ```
 repeat 3 times {
     run @INTIFACE.vibrate(1, 0.5)
     wait 0.5s
 }
+```
+
+Or follow a value that changes:
+
+```
 every 1s until @done is true {
     launch @INTIFACE.vibrate(@level_in, 1)
 }
@@ -48,8 +55,8 @@ every 1s until @done is true {
 
 ## Fields
 
-- `connected`: true while Intiface answers and has a device.
-- `devices`: how many devices Intiface has connected.
+- `connected`: whether Intiface is running and has a device.
+- `devices`: how many devices are connected.
 - `level`: the strongest vibration running, from 0 to 1.
 
 ```
@@ -61,18 +68,22 @@ on @INTIFACE.devices changes {
 }
 ```
 
-## Limits and stopping
+## Limits
 
-The page's **Strongest allowed** caps every call, from scripts, actions
-and contacts alike, and lowering it reaches what is already running.
+**Strongest allowed** on the Intiface page limits every call, from scripts,
+actions and contacts. If you lower it, anything already running gets lowered as
+well.
 
-A vibration ends when its time is up, when the flow that asked stops
-waiting, at `stop()`, or when the device leaves. If the extension or the
-app stops, Intiface stops every device.
+Stopping a script stops what it started. If the extension or the client
+closes, Intiface stops every device.
 
 ## Contacts
 
-`vibrate` and `stop` also reach a contact you control:
-`run @INTIFACE.|Amy|.vibrate(0.5, 2)` drives Amy's devices while she
-lets you control her. A contact who controls you can do the same to
-yours, and your Strongest allowed still applies.
+`vibrate` and `stop` also work on a contact you control:
+
+```
+run @INTIFACE.|Amy|.vibrate(0.5, 2)
+```
+
+A contact who controls you can do the same with your devices, up to your own
+Strongest allowed.

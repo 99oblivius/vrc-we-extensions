@@ -1,16 +1,16 @@
 # Contributing
 
-Pull requests are welcome. Open an issue first for anything larger than a fix, so the change can be agreed before you write it.
+Pull requests are welcome! If it's more than a fix, please open an issue first so we can agree on it before you spend time writing it.
 
 ## Contribution license
 
-The SDK in this repository is offered under the [Apache License 2.0](sdk/LICENSE); the template and the extensions are offered under the [MIT License](LICENSE).
+The SDK in this repository is offered under the [Apache License 2.0](sdk/LICENSE). The template and the extensions are offered under the [MIT License](LICENSE).
 
-By submitting a contribution (a pull request, patch, or any other material) to this repository, you confirm that you wrote it, or otherwise have the right to submit it under the terms of the licence of the part you changed, and that you keep the copyright in your contribution.
+By submitting a contribution (a pull request, patch, or any other material) to this repository, you confirm that you wrote it, or otherwise have the right to submit it under the terms of the license of the part you changed, and that you keep the copyright in your contribution.
 
 ## Checks
 
-Every pull request must pass:
+Every pull request must pass these:
 
 ```bash
 cargo fmt --all --check
@@ -18,32 +18,51 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-A new extension is a crate in `extensions/` that declares itself for the index (`[package.metadata.vrc-we] index = true`, and `disclosures = [ … ]` for what it can do that its grants do not say), so `cargo run -p index` finds it from cargo's own metadata rather than a list someone keeps by hand.
+If you changed a dependency, update the notices in the same commit:
 
-The client hosts these modules; its own checks stay the boundary, so an extension is written to the SDK's contract and not around it. A change to that contract — an event, a command, a variant or a field a module built earlier would not read — bumps `BOUNDARY_VERSION`. New fields carry `#[serde(default)]` instead.
+```bash
+cargo about generate --locked --fail about.hbs --workspace -o THIRD-PARTY-NOTICES.txt
+```
 
-An extension's own tests run in this workspace; a change to the camera or the template keeps `cargo test --workspace` green.
+Please don't commit built modules.
 
-## Shaping the SDK
+## Adding an extension
 
-Requests to expand or adapt the SDK are welcome: an event, a command, a field
-or a shape that would let an extension do what it can't today, or do it better.
-Open an issue that says what the extension needs and why, or bring it to the
-[Discord server](https://discord.gg/B9DRpBMd6U). A change that widens the
-boundary is weighed against what the client must keep enforcing, and lands with
-a `BOUNDARY_VERSION` bump where an older module would not read it.
+Put it in `extensions/`, and add this to its `Cargo.toml` to have it released:
 
-## Inclusion
+```toml
+[package.metadata.vrc-we]
+index = true
+repository = "99oblivius/vrc-we-extensions"
+disclosures = ["account"]
+```
 
-An extension reaches the index by passing the rules in [POLICY.md](POLICY.md):
-it builds from source, names its author and licence, declares its disclosures
-and its grants, and links the terms its users accept.
+`repository` keeps it out of the releases of forks.
+
+Use `disclosures` for anything users should know before installing that the manifest doesn't already show. The client has its own text for `account` (needs an account with a service) and `device_control` (controls physical devices). Anything else is shown the way you wrote it.
+
+The name, version and author in the manifest must match `Cargo.toml`. `from_cargo!` does that for you, and the template already uses it.
+
+Have a look at [POLICY.md](POLICY.md) to see what can be listed.
+
+## Improving the SDK
+
+Is there something an extension can't do yet? [Open an issue](https://github.com/99oblivius/vrc-we-extensions/issues) or ask on [Discord](https://discord.gg/B9DRpBMd6U), and tell me what you need it for.
+
+Changes to the SDK need to work with older clients and older extensions:
+
+- Raise `BOUNDARY_VERSION` for a new event, command, enum variant or manifest field.
+- Add `#[serde(default)]` to any other new field.
 
 ## Releases
 
-A tag names one version for the whole workspace, and the release checks every
-listed extension against it. Changing one extension's version bumps the
-workspace and every module with it, so the set moves together.
+All extensions share one version. Pushing a `v<version>` tag builds the listed ones and publishes them in a release, along with an `index.json`. The client uses the index to check the size and SHA-256 of what it downloads.
+
+You can build the same files into `dist/` yourself:
+
+```bash
+cargo modules
+```
 
 ## Commit messages
 

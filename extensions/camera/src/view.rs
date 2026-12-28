@@ -227,7 +227,7 @@ impl Camera {
             rows.push(Node::Divider);
         }
         rows.push(
-            "Read from VRChat as this starts; VRChat doesn't report a slider moved in game.".into(),
+            "These are read from VRChat when the extension starts. VRChat doesn't report sliders you move in game.".into(),
         );
         rows
     }
@@ -237,7 +237,7 @@ impl Camera {
     fn positions_rows(&self, id: &str, columns: u8) -> Vec<Node> {
         let mut rows: Vec<Node> = vec![
             Text::heading("Positions").into(),
-            "Each belongs to the world it was saved in.".into(),
+            "Positions only make sense in the world you saved them in.".into(),
         ];
         if !self.positions.is_empty() {
             let chosen = (id == "pick_position").then_some(self.spot).flatten();
@@ -536,7 +536,7 @@ impl Camera {
             let field =
                 |k: usize| number_node(&format!("s:{i}:{k}"), STEP_LABELS[k], Some(step[k]));
             rows.push(Node::Divider);
-            rows.push(format!("From key {key}, in metres and degrees").into());
+            rows.push(format!("From key {key}, in meters and degrees").into());
             rows.push(
                 Grid::new(3, (0..6).map(field).collect())
                     .gap(PANEL_GAP)
@@ -716,7 +716,7 @@ impl Camera {
         if v < least / 2.0 {
             return self.on_write(SMOOTH_MOVEMENT, &Value::Bool(false), out);
         }
-        self.on_write(SMOOTHING_STRENGTH, &Value::Number(f64::from(v)), out);
+        self.on_write(SMOOTHING_STRENGTH, &v.into(), out);
         if !self.smoothing() {
             self.on_write(SMOOTH_MOVEMENT, &Value::Bool(true), out);
         }
@@ -734,7 +734,7 @@ impl Camera {
     }
 
     /// Selects key `key` of the edited track and moves the camera and its
-    /// optics there at once, pausing the track. Returns false if there is no
+    /// optics there right away, pausing the track. Returns false if there is no
     /// track with a start.
     fn go_to_key(&mut self, key: usize, out: &mut Vec<Command>) -> bool {
         let t = self.track.and_then(|i| self.tracks.get(i));
@@ -834,7 +834,7 @@ impl Camera {
                 t.optics = Some(now);
                 self.key = Some(0);
                 self.note = Some(
-                    "The track starts at the camera: move it and add the next keyframe.".to_owned(),
+                    "The track starts at the camera. Move it and add the next keyframe.".to_owned(),
                 );
                 self.save_index(out);
             }
@@ -1211,7 +1211,7 @@ impl Camera {
             }
             "key_del" if self.key.is_some_and(|k| k > self.last_key()) => {
                 self.note = Some(
-                    "A closed track ends at its start: set it to play once to remove the way back."
+                    "A closed track ends at its start. Set it to play once to remove the way back."
                         .to_owned(),
                 );
             }

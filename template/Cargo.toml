@@ -15,5 +15,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 vrc-we-sdk = { workspace = true }
 
-# Deliberately no `[package.metadata.vrc-we]`: the index tool publishes only
-# crates that declare it, and the template is a starting point, never released.
+# To release your extension, add:
+#
+# [package.metadata.vrc-we]
+# index = true
+# disclosures = []

@@ -1,4 +1,4 @@
-//! What it declares and shows: fields, OSC, the page, the pads and the editor.
+//! The manifest, the fields, OSC, the page, the pads and the editor.
 use crate::*;
 
 use super::support::*;
@@ -10,7 +10,7 @@ use vrc_we_sdk::{Act, UiEvent};
 fn the_manifest_validates() {
     let manifest = Camera::default().manifest();
     assert_eq!(manifest.validate(), Ok(()));
-    // The script editor's hover says what each one is for.
+    // The script editor shows it on hover.
     let ns = manifest.namespace.expect("a namespace");
     let bare: Vec<&str> = ns
         .fields
@@ -101,7 +101,7 @@ fn vrchats_settings_are_written_over_osc_and_read_back() {
 }
 
 #[test]
-fn every_call_but_a_playing_coroutine_gets_one_reply_at_once() {
+fn every_call_but_a_playing_coroutine_gets_one_reply_right_away() {
     let mut cam = known([0.0; 6]);
     for event in [
         call("move_local", &[1.0, 0.0, 0.0]),
@@ -233,7 +233,7 @@ fn keys_are_edited_in_place_and_reordered() {
 }
 
 #[test]
-fn a_dragged_key_moves_between_its_neighbours_and_the_last_sets_the_length() {
+fn a_dragged_key_moves_between_its_neighbors_and_the_last_sets_the_length() {
     let step = |s: f32| lin([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, s]);
     let (mut cam, _) = with_track("Orbit", &[step(2.0), step(4.0), step(2.0)]);
     cam.handle(press("open_editor"));
@@ -314,8 +314,8 @@ fn the_editor_searches_chooses_and_edits_a_tracks_keys() {
     let copy = format!("copy {}", wex(&cam.tracks[0].steps));
     assert!(shown(&cam, true).contains(&copy));
     assert_eq!(wex(&[FORWARD]), "[\n    {forward: 1, seconds: 0.2}\n]");
-    // A track with no start starts where the camera stood when the editor
-    // showed it, and stays there as the camera moves.
+    // A track without a start gets the camera's pose when the editor shows it,
+    // and keeps it when the camera moves.
     assert_eq!(cam.tracks[0].start, Some([0.0; 6]));
     cam.handle(pose_in([5.0, 1.0, 0.0, 0.0, 90.0, 0.0]));
     let path = keys_of(cam.shown_editor.as_ref().unwrap()).unwrap();
@@ -434,7 +434,7 @@ fn a_held_pad_flies_the_camera_until_it_is_let_go() {
     assert_eq!(
         (sent(&out, "/usercamera/TurnSpeed"), cam.turn_speed),
         (Some(vec![OscArg::Float(2.0)]), 90.0),
-        "VRChat's turn speed and the pads' are two"
+        "VRChat's turn speed is separate from the pads'"
     );
     cam.handle(hold("fly:yaw_right", true));
     let pose = sent_pose(&cam.handle(timer(PLAY))).unwrap();
@@ -597,7 +597,10 @@ fn pads_fly_level_by_default_and_on_the_cameras_axes_when_local() {
     );
     let view = rotation(&tilted) * Vec3::Z;
     assert!(near(flown("forward", true), view), "local, along the view");
-    assert!(flown("forward", true).y < -0.5, "pitched down, it sinks");
+    assert!(
+        flown("forward", true).y < -0.5,
+        "looking down, it goes down"
+    );
 }
 
 #[test]
@@ -741,7 +744,7 @@ fn a_key_inserted_at_the_camera_keeps_the_later_keys_where_and_when_they_are() {
 fn go_to_key_snaps_the_camera_to_the_chosen_key() {
     let mut cam = recorded(START, &KEYS);
     cam.handle(chosen(EDITOR, "scene", 2));
-    let pose = sent_pose(&cam.handle(edit("key_go"))).expect("at once");
+    let pose = sent_pose(&cam.handle(edit("key_go"))).expect("right away");
     assert!(same_pose(pose, KEYS[1]), "{pose:?}");
     assert!(cam.plays.is_empty());
     let mut fresh = known(START);
@@ -821,7 +824,7 @@ fn reports_wait_while_poses_go_out_and_the_last_one_is_taken_after() {
             break;
         }
         let out = cam.handle(timer(PLAY));
-        // VRChat follows a send behind.
+        // VRChat's reports are one message late.
         if let Some(sent) = sent_pose(&out) {
             cam.handle(pose_in(poses.last().copied().unwrap_or([0.0; 6])));
             poses.push(sent);
@@ -829,7 +832,7 @@ fn reports_wait_while_poses_go_out_and_the_last_one_is_taken_after() {
     }
     assert!(
         close(*poses.last().unwrap(), [0.0, 0.0, 4.0, 0.0, 0.0, 0.0]),
-        "the late reports take nothing from the path: {:?}",
+        "late reports don't change the path: {:?}",
         poses.last()
     );
     cam.handle(pose_in([0.0, 0.0, 3.9, 0.0, 0.0, 0.0]));
@@ -837,7 +840,7 @@ fn reports_wait_while_poses_go_out_and_the_last_one_is_taken_after() {
     settle(&mut cam);
     assert!(
         close(cam.pose, [0.0, 0.0, 3.9, 0.0, 0.0, 0.0]),
-        "settled, VRChat's last word is taken"
+        "once settled, VRChat's last report counts"
     );
     cam.handle(pose_in([1.0, 0.0, 3.9, 0.0, 0.0, 0.0]));
     assert_eq!(cam.pose[0], 1.0, "and its moves after");
@@ -889,7 +892,7 @@ fn play_starts_at_the_chosen_key_pauses_and_stops_back_at_the_start() {
     cam.handle(edit("play"));
     cam.handle(press("play:track_0"));
     cam.handle(press("play:track_0"));
-    assert_eq!(cam.plays.len(), 1, "a track never plays twice at once");
+    assert_eq!(cam.plays.len(), 1, "a track only plays once");
     let next = sent_pose(&cam.handle(timer(PLAY))).unwrap();
     assert!(
         position(&next).distance(position(&paused)) < 0.2,
@@ -1021,7 +1024,7 @@ fn while_the_clock_runs_the_editor_moves_its_camera_and_playhead_alone() {
     assert_eq!(
         built.cameras,
         [cam.scene_camera()],
-        "built anew once it stops"
+        "built again once it stops"
     );
     assert_eq!(built.hint, HINT);
 }
@@ -1116,10 +1119,14 @@ fn a_slider_dragged_live_is_not_pulled_back_by_vrchats_late_echoes() {
     cam.handle(number_in(EDITOR, "zoom", 50.0));
     cam.handle(number_in(EDITOR, "zoom", 60.0));
     cam.handle(echo(50.0));
-    assert_eq!(zoom(&cam), 60.0, "an echo of an older value waits");
+    assert_eq!(zoom(&cam), 60.0, "a report of an older value waits");
     cam.handle(echo(60.0));
     cam.handle(timer(SETTLE_SETTINGS));
-    assert_eq!(zoom(&cam), 60.0, "settled, VRChat's last word");
+    assert_eq!(
+        zoom(&cam),
+        60.0,
+        "once settled, VRChat's last report counts"
+    );
     cam.handle(echo(80.0));
     assert_eq!(zoom(&cam), 80.0, "at rest, VRChat's moves come through");
 }
@@ -1147,7 +1154,7 @@ fn a_tracks_optics_and_a_written_toggle_are_not_pulled_back_by_late_echoes() {
     assert_eq!(
         cam.optics_now()[0],
         mid,
-        "a play's zoom holds against an echo"
+        "a late report doesn't change a play's zoom"
     );
     cam.handle(Event::Write {
         field: "lock".into(),
@@ -1158,7 +1165,7 @@ fn a_tracks_optics_and_a_written_toggle_are_not_pulled_back_by_late_echoes() {
         args: vec![OscArg::Bool(false)],
     }));
     let lock = TOGGLES.iter().position(|t| t.0 == "lock").unwrap();
-    assert!(cam.toggles[lock], "a toggle written holds against an echo");
+    assert!(cam.toggles[lock], "a late report doesn't change a toggle");
 }
 
 #[test]
@@ -1214,7 +1221,7 @@ fn a_play_rebuilds_no_view_and_arms_no_rest_timer_and_ends_on_its_optics() {
             .iter()
             .filter(|c| matches!(c, Command::Modal { .. }))
             .count();
-        if let Some(z) = sent(&out, "/usercamera/Zoom").and_then(|a| arg_f32(&a[0])) {
+        if let Some(z) = sent(&out, "/usercamera/Zoom").and_then(|a| a[0].as_f32()) {
             sends += 1;
             last = Some(z);
         }
@@ -1227,7 +1234,7 @@ fn a_play_rebuilds_no_view_and_arms_no_rest_timer_and_ends_on_its_optics() {
     );
     let out = rests_end(&mut cam);
     let last = sent(&out, "/usercamera/Zoom")
-        .and_then(|a| arg_f32(&a[0]))
+        .and_then(|a| a[0].as_f32())
         .or(last);
     assert_eq!(last, Some(90.0), "the last value still goes out");
 }

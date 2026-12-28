@@ -1,64 +1,63 @@
 # intiface
 
-Devices as `@INTIFACE`. It drives what a local [Intiface](https://intiface.com) server has connected, from mappings and scripts, and from a contact who controls you when you consent.
+Vibrates devices connected to [Intiface Central](https://intiface.com) from your mappings and scripts. Contacts you let control you can use it as well.
 
-It is the device-control worked example: a protocol spoken as plain JSON over a socket the client holds, with no client library, and a design where stopping is never left to one mechanism.
+```
+run @INTIFACE.vibrate(0.5, 2)            # every device, half strength, 2 seconds
+run @INTIFACE.vibrate(1, 0.5, "Lush 3")  # one device
+run @INTIFACE.stop()
+```
 
-## Before you start
+## Setup
 
-Run Intiface Central and start its server. This extension connects to `ws://127.0.0.1:12345` and keeps looking for it, so the order doesn't matter. If you moved the port, remap it in the extension's Settings. Devices are connected through Intiface, on the same computer.
+1. Install Intiface Central on the same computer, connect your devices in it, and start its server.
+2. Install this extension. It connects on its own, and it doesn't matter which one you start first.
 
-## What it declares
+It uses port 12345 by default. If yours is different, change it in the extension's settings.
 
-| Part | What |
+The status bar and the extension's page show how it's going:
+
+| Status | Meaning |
 |---|---|
-| namespace | `@INTIFACE`: `connected`, `devices`, `level` |
-| methods | `vibrate(intensity, seconds, device to none)`, `stop()`, both open to a contact who controls you |
-| page | `intiface`: its state, its devices, the strongest allowed, stop, scan, reconnect |
-| status | a line in the status bar, with Intiface's logo |
-| actions | Vibrate, Stop all devices |
-| conditions | Connected, Connected devices |
-| network | this computer, TCP 12345 |
-| disclosures | `device_control` |
+| Not running | Intiface isn't running, or uses another port. The extension keeps trying |
+| Connecting | It is connecting, or has lost the connection |
+| Waiting for a device | Intiface is running, but no device is connected |
+| Connected | Ready |
+| Refused this client | Usually Intiface is too old. Update it, then press Reconnect |
 
-## Using it
+## In scripts and mappings
 
-`intensity` runs from 0 to 1, in whatever steps the device has. Anything above nothing is at least one step. `seconds` is at most 300, and a longer effect is a script asking again. `device` names one device as the page lists it; left out, it drives every device.
-
-`vibrate` waits until its time is up and answers true. It answers false when it couldn't run, or when `stop` or a later call took over. An output has one holder: whoever asked last.
-
-**Strongest allowed** on the page caps every call, whoever made it, and lowering it reaches what is already running.
-
-| Line | Colour | When |
-|---|---|---|
-| Not running | grey | nothing answers on its port, and it keeps looking |
-| Connecting | yellow | a first try, or a server that was there is on its way back |
-| Waiting for a device | yellow | Intiface answered and has nothing to drive |
-| Connected | green | Intiface answered and has a device. The `connected` field is true only here |
-| Refused this client | red | usually an Intiface older than Buttplug spec 4. It holds until Reconnect |
-
-## How it stops
-
-A vibration has no duration in the protocol: it runs until something stops it. So stopping is layered, and these were measured against Intiface Engine 5.0.5 with a simulated device:
-
-1. **Its own time.** Every call has a length, ended by a timer in the module.
-2. **The caller.** A flow that stops waiting ends it, within a tick. So do `stop` and a device leaving.
-3. **The socket.** When the module stops or faults, or the client exits or is killed, the socket closes and Intiface stops every device. Measured: within a millisecond, for a clean close and for a killed process.
-4. **Your limit.** The strongest allowed applies on every path.
-5. **The server's watchdog.** When a server sets a ping limit, the module pings at a third of it. Measured: a client that stops pinging has its device stopped at the limit.
-
-**A hung client is the one case left.** A client frozen with its socket open stops nothing on its own, and Intiface ships with its ping limit off. Set a ping limit in Intiface Central to close that.
-
-## Files
-
-| File | What lives there |
+| | |
 |---|---|
-| `manifest.rs` | what the module declares |
-| `lib.rs` | the flow: every event is one step, one reconcile, and one publish of what changed |
-| `protocol.rs` | the wire: messages sent and read, and steps from a level |
+| `vibrate(intensity, seconds, device)` | `intensity` is 0 to 1, `seconds` up to 300. Leave out `device` for all of them. Returns true when the time is up, or false if it couldn't run or something else took over |
+| `stop()` | stops every device |
+| `connected` | whether Intiface is running and has a device |
+| `devices` | how many devices are connected |
+| `level` | the strongest vibration running, 0 to 1 |
+
+If two calls use the same device, the last one takes over.
+
+## Limits and safety
+
+**Strongest allowed** on the page limits every call, contacts included. If you lower it, anything already running gets lowered as well.
+
+A device stops when:
+
+- the time is up
+- the script that started it is stopped
+- someone presses stop
+- the extension or the client closes or crashes (Intiface stops every device in that case)
+
+If the client freezes without closing, a device can keep running. I recommend setting a ping limit in Intiface Central, so it stops every device when the client no longer responds.
+
+## Source
+
+| File | Contents |
+|---|---|
+| `manifest.rs` | the manifest |
+| `lib.rs` | the connection (`linked`) and the calls (`vibrate`) |
+| `protocol.rs` | the messages of the [Buttplug protocol](https://buttplug.io/docs/spec/), version 4 |
 | `page.rs` | the page and the status line |
-
-## Build and test
 
 ```bash
 cargo wasm -p intiface

@@ -1,14 +1,18 @@
-//! The repository's `index.json`, built from what cargo already knows.
+//! Builds the repository's extensions and its `index.json`.
 //!
-//! Every workspace package that sets `package.metadata.vrc-we.index = true`
-//! is built for the target the workspace states, copied beside the index,
-//! hashed, and listed. Nothing is restated here: the name, version, author
-//! and description come from the crate's own manifest and the target from
-//! `[workspace.metadata.vrc-we]`, so the index cannot disagree with it.
+//! Every workspace package with `package.metadata.vrc-we.index = true` is
+//! built, copied beside the index, hashed and listed. Its name, version, author
+//! and description come from its `Cargo.toml`. One that also has a `repository`
+//! (`owner/name`) is only listed in that repository's releases, so forks leave
+//! it out.
 //!
 //! ```text
-//! cargo run -p index -- --name community --out dist
+//! cargo run -p index -- --out dist
 //! ```
+//!
+//! The index is named after the repository in `[workspace.package]`. A fork's
+//! release is named after the fork's owner, since a client can't add two
+//! repositories of one name. `--name` sets another.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -83,24 +87,25 @@ fn main() -> std::process::ExitCode {
 
 /// What one marked package contributes to the document.
 struct Marked {
-    /// The name it is listed under.
+    /// The name it is listed under: its package's, with `_` for `-` as
+    /// `from_cargo!` writes it, unless its metadata has a `name`.
     name: String,
     /// The package cargo builds.
     package: String,
     version: String,
     author: String,
     description: String,
-    /// What the extension lets a person know about itself before install:
+    /// What users should know about the extension before installing it:
     /// free identifiers it decides on (`device_control`, `account`), shown
-    /// verbatim beside the usual details and summarised when its repository
-    /// is added.
+    /// as written beside the usual details.
     disclosures: Vec<String>,
     /// Its cdylib's file name, without the extension.
     lib: String,
 }
 
 fn run() -> Result<String, Error> {
-    let mut name = String::from("community");
+    let here = repository();
+    let mut name = index_name(&here);
     let mut out = PathBuf::from("dist");
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -144,6 +149,10 @@ fn run() -> Result<String, Error> {
         if table.get("index").and_then(Value::as_bool) != Some(true) {
             continue;
         }
+        let only = table.get("repository").and_then(Value::as_str);
+        if only.is_some_and(|only| !only.eq_ignore_ascii_case(&here)) {
+            continue;
+        }
         let package_name = package["name"]
             .as_str()
             .ok_or_else(|| Error::Json("a package without a name".into()))?;
@@ -151,8 +160,7 @@ fn run() -> Result<String, Error> {
             name: table
                 .get("name")
                 .and_then(Value::as_str)
-                .unwrap_or(package_name)
-                .to_owned(),
+                .map_or_else(|| package_name.replace('-', "_"), str::to_owned),
             package: package_name.to_owned(),
             version: package["version"]
                 .as_str()
@@ -229,6 +237,31 @@ fn run() -> Result<String, Error> {
         document["extensions"].as_array().map_or(0, Vec::len),
         out.display()
     ))
+}
+
+/// The repository in `[workspace.package]`, as `owner/name`.
+fn own_repository() -> &'static str {
+    let url = env!("CARGO_PKG_REPOSITORY");
+    url.strip_prefix("https://github.com/").unwrap_or(url)
+}
+
+/// The repository the release is for, as `owner/name`: the one GitHub Actions
+/// runs in, or [`own_repository`].
+fn repository() -> String {
+    let here = std::env::var("GITHUB_REPOSITORY").unwrap_or_default();
+    match here.is_empty() {
+        true => own_repository().to_owned(),
+        false => here,
+    }
+}
+
+/// The name of the index of the repository `here`, when none is given.
+fn index_name(here: &str) -> String {
+    let (owner, name) = here.split_once('/').unwrap_or(("", here));
+    match here.eq_ignore_ascii_case(own_repository()) {
+        true => name.to_owned(),
+        false => owner.to_owned(),
+    }
 }
 
 fn label(package: &Value) -> String {

@@ -1,59 +1,42 @@
-//! Twitch for mappings: chat messages, channel point redemptions, subs, cheers,
-//! raids, hype trains and follows arrive over one EventSub WebSocket, and a
-//! mapping reacts to them. The page is setup and maintenance only: whether the
-//! account is connected, what is being listened for, and what went wrong last.
+//! `@TWITCH`: reacts to events on a Twitch channel, and sends messages, polls
+//! and more.
 //!
-//! The token is the person's own user token, obtained through Twitch's device
-//! authorization grant with a public client: the module asks for a code, the
-//! page offers Twitch's own address with that code already in it, and the
-//! person approves there. Nothing is typed into the client, and there is no
-//! redirect and no client secret. The pair lives in the OS keyring;
-//! `/oauth2/validate` names the account, the client and the scopes, and every
-//! Helix call carries the application's client id.
+//! Each job is a task:
 //!
-//! A public client's refresh token is one-time use and expires after 30 days
-//! unused, so every renewal rotates both halves and a lapsed one sends the
-//! person back through one approval. The flow end to end: the page's Connect
-//! asks `/oauth2/device` for a code, the page shows the verification address,
-//! the module polls `/oauth2/token` at the interval Twitch gave, and the
-//! answer is stored and checked. The renewal timer is armed a minute before
-//! the access token's life ends. The action that met the 401 is repeated once:
-//! Twitch refused it before doing anything, so repeating it is not doing it
-//! twice.
-//!
-//! Every event is one step, then one reconcile of what is wanted against what
-//! exists, then one publish of what changed. A socket opens only while the
-//! client's rules read something it can subscribe, since Twitch closes one
-//! with no subscription after ten seconds. `connected` is true once the socket
-//! is welcomed and everything wanted is active; anything short of that shows
-//! as waiting, with what it is waiting for.
-//!
-//! Build: `cargo wasm -p twitch`.
+//! - `sign_in` gets a token through Twitch's device code flow, which needs no
+//!   secret and no redirect.
+//! - `check` checks the token in the keyring at the start.
+//! - `keep_token` renews it a minute before it expires, or when a request
+//!   gets a 401. A refresh token works once and expires after 30 days.
+//! - `listen` keeps the EventSub connection, and `subscribe` requests the
+//!   subscriptions that mappings and scripts need.
+//! - `act` sends one action.
 
 mod manifest;
 mod page;
 mod protocol;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 
-use vrc_we_sdk::{
-    Command, Data, Endpoint, Event, Extension, Header, Manifest, Node, Shape, Status, UiEvent,
-    Value,
-};
+use vrc_we_sdk::tasks::{race, App, Conn, Cx, Either, HttpRequest, Task, Tasks};
+use vrc_we_sdk::{Data, Endpoint, Event, Header, Manifest, Shape, UiEvent, Value};
 
 use page::{Events, Snapshot};
-use protocol::{Frame, Group, Identity, Token, GROUPS};
+use protocol::{
+    Frame, Group, Identity, Token, CHAT_MAX, CHOICE_MAX, GROUPS, POLL_TITLE_MAX, TITLE_MAX,
+};
 use serde_json::Value as Json;
 
-vrc_we_sdk::export!(Twitch);
+vrc_we_sdk::export!(Tasks<Twitch>);
 
 const PAGE: &str = "twitch";
-/// `"Bearer <access>"`, which both Helix and `/oauth2/validate` take.
+/// Contains `Bearer <token>`, the header Twitch expects.
 const SECRET_AUTH: &str = "auth";
 const SECRET_REFRESH: &str = "refresh";
 const K_IDENTITY: &str = "identity";
 
-/// What each send needs of the token; a refusal names it.
+/// The permission each action needs.
 const SCOPE_CHAT: &str = "user:write:chat";
 const SCOPE_CLIP: &str = "clips:edit";
 const SCOPE_BROADCAST: &str = "channel:manage:broadcast";
@@ -61,33 +44,28 @@ const SCOPE_ANNOUNCE: &str = "moderator:manage:announcements";
 const SCOPE_COMMERCIAL: &str = "channel:edit:commercial";
 const SCOPE_POLLS: &str = "channel:manage:polls";
 
-/// The Twitch application this build asks for a token. A client id is public
-/// — Twitch says so, and it travels in every authorize URL — but it names one
-/// application: a fork must register its own and replace this, since reusing
-/// it would be a second application in Twitch's eyes.
+/// The id of this application on Twitch. It is public. A fork needs its own.
 const CLIENT_ID: &str = "awyzerbycsfre9z9rsox3q0wlpnn9r";
 
-/// How long before a token's expiry it is renewed.
-const REFRESH_LEAD_MS: u64 = 60_000;
-/// The shortest and the longest wait before asking Twitch again.
-const RETRY_MS: u32 = 5_000;
-const RETRY_MAX_MS: u32 = 300_000;
-/// How long a new socket has to be welcomed.
-const WELCOME_MS: u32 = 30_000;
-/// Creates out at once. The full surface is 16, and the host allows 16 requests
-/// and sockets in all (`NET_OPEN_MAX`): this leaves room for two sockets and
-/// the actions a mapping sends.
+/// How long before a token expires it is renewed.
+const REFRESH_LEAD: Duration = Duration::from_secs(60);
+/// The shortest wait before asking Twitch again. It doubles each time, up to
+/// [`RETRY_MAX`].
+const RETRY: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(300);
+/// How long Twitch has to welcome a new connection.
+const WELCOME: Duration = Duration::from_secs(30);
+/// How many subscriptions are requested at the same time.
 const SUB_WINDOW: usize = 4;
-/// Notifications remembered, to count one delivered twice once.
+/// How many events are remembered, to ignore one that is sent twice.
 const SEEN_MAX: usize = 64;
-/// Chat messages it sent, remembered until their echo comes back.
+/// How many sent chat messages are remembered, to ignore them when they arrive
+/// as events.
 const OWN_CHAT_MAX: usize = 16;
-/// What a mapping's poll runs for, within Twitch's bounds.
-const POLL_SECONDS: u64 = 300;
-const POLL_MIN_SECONDS: u64 = 15;
-const POLL_MAX_SECONDS: u64 = 1800;
+/// How long a poll lasts if the caller doesn't say.
+const POLL_SECONDS: f64 = 300.0;
 
-/// What the client's rules and scripts read of this extension, by name.
+/// The fields and signals that mappings and scripts use.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Watched {
     fields: Vec<String>,
@@ -95,9 +73,7 @@ struct Watched {
 }
 
 impl Group {
-    /// What its signal carries: the value a mapping's payload match compares,
-    /// so a number group matches with a numeric condition and a text one with
-    /// equality, and the group itself already says which event it was.
+    /// The type of `signal`'s value.
     fn payload_shape(self, signal: &str) -> Shape {
         match (self, signal) {
             (Self::Redeems, _) => Shape::Text { max: 256 },
@@ -111,8 +87,7 @@ impl Group {
     }
 }
 
-/// The signal one event is sent under, and what it carries: the value a
-/// mapping matches, since the signal's name already says what happened.
+/// The signal for an event, and its value.
 fn signal_of(fact: &protocol::Fact) -> Option<(&'static str, Value)> {
     let kind = fact.kind.as_str();
     Some(match kind {
@@ -141,8 +116,7 @@ fn signal_of(fact: &protocol::Fact) -> Option<(&'static str, Value)> {
 }
 
 impl Watched {
-    /// The groups these references need: a signal names its own group, and a
-    /// field the groups that write it.
+    /// The groups these fields and signals need.
     fn groups(&self) -> Vec<Group> {
         let mut out: Vec<Group> = Vec::new();
         let want = |g: Group, out: &mut Vec<Group>| {
@@ -160,7 +134,7 @@ impl Watched {
         }
         for field in &self.fields {
             match field.as_str() {
-                // Written by every event.
+                // Every event sets these.
                 "event" | "user_name" => {
                     for g in GROUPS {
                         want(g, &mut out);
@@ -180,13 +154,13 @@ impl Watched {
                 "tier" | "months" => want(Group::Subs, &mut out),
                 "viewers" => want(Group::Raid, &mut out),
                 "hype_level" | "hype_progress" | "hype_goal" => want(Group::Hype, &mut out),
-                // `connected` holds a socket open, which needs one subscription,
-                // and this is the group that needs no scope.
+                // `connected` needs a connection, which needs a subscription.
+                // This group needs no permission.
                 "live" | "connected" => want(Group::Live, &mut out),
                 "poll_title" | "poll_status" | "poll_winner" | "poll_votes" => {
                     want(Group::Poll, &mut out)
                 }
-                // `user` and `error` are its own state: no event.
+                // `user` and `error` don't come from events.
                 _ => {}
             }
         }
@@ -195,42 +169,53 @@ impl Watched {
     }
 }
 
-/// Whether the held token can be used.
+/// The state of the sign-in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Login {
-    /// No token is held, or none could be read: nothing is forgotten by it.
+    /// There is no token, or it couldn't be read from the keyring.
     #[default]
     Out,
-    /// A token is being read or checked.
+    /// A token is being loaded or checked.
     Checking,
-    /// Checked: `identity` names its account.
+    /// The token is valid.
     In,
-    /// Twitch refused it and its renewal.
+    /// Twitch refused the token, and refused to renew it.
     Expired,
 }
 
-/// One subscription this session wants.
+/// A subscription that is needed.
+#[derive(Debug, Clone, PartialEq)]
+struct Wanted {
+    group: Group,
+    kind: &'static str,
+    version: u32,
+    condition: Json,
+}
+
+/// The state of a subscription. One that is needed and not listed hasn't been
+/// requested yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Sub {
-    Queued,
-    /// Its create is out.
+    /// Requested.
     Sent,
-    /// Twitch answered 202, or that it already exists.
+    /// Confirmed.
     Active,
-    /// Twitch was busy or unreachable: it goes again after a wait.
+    /// Twitch was busy or couldn't be reached. It will be requested again after
+    /// a wait.
     Retrying,
-    /// Twitch said no, which holds until Reconnect or a new token.
+    /// Refused. It isn't requested again until Reconnect or a new token.
     Refused(String),
 }
 
-/// A socket, and its session once Twitch welcomed it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A connection that Twitch has welcomed.
 struct Socket {
-    id: u64,
-    session: Option<String>,
+    conn: Conn,
+    session: String,
+    /// If nothing arrives for this long, the connection is dead.
+    quiet: Duration,
 }
 
-/// An action a mapping can send.
+/// What can be sent to Twitch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     Chat,
@@ -243,7 +228,7 @@ enum Action {
 }
 
 impl Action {
-    /// What a refusal calls it, and the scope it needs.
+    /// Its name in error messages, and the permission it needs.
     fn names(self) -> (&'static str, &'static str) {
         match self {
             Self::Chat => ("chat", SCOPE_CHAT),
@@ -257,116 +242,507 @@ impl Action {
     }
 }
 
-/// A chat message it sent: its text until Twitch answers, then the id
-/// Twitch gave it. Its echo in chat is dropped, so a reply never hears
-/// itself.
+/// A chat message that was sent: its text, and its id once Twitch answered or
+/// it arrived as an event, whichever is first. The second of the two removes
+/// it. The event is ignored, so a reply doesn't trigger itself.
 #[derive(Debug, Clone, PartialEq)]
 struct OwnChat {
     text: String,
     id: Option<String>,
 }
 
-/// A request as asked, kept so a renewal can repeat it once: a 401 means
-/// Twitch did not do the work, so repeating it is not doing it twice.
-#[derive(Debug, Clone, PartialEq)]
-struct Request {
-    method: String,
-    url: String,
-    content: Option<(&'static str, String)>,
-}
-
-/// A request that is out, and what its answer is for. Dropping one is how an
-/// answer the host can't cancel is ignored: it finds nothing here.
-#[derive(Debug, Clone, PartialEq)]
-enum Pending {
-    Validate,
-    Refresh,
-    /// Asking Twitch for a device code.
-    Device,
-    /// Asking whether the person has approved it yet.
-    DeviceToken,
-    Subscribe {
-        kind: String,
-    },
-    /// Whether the stream is live right now.
-    Stream,
-    Action {
-        action: Action,
-        request: Request,
-        retried: bool,
-    },
-}
-
 #[derive(Default)]
 pub struct Twitch {
     login: Login,
-    /// The account the token was last checked to be: it outlives a keyring
-    /// that can't be read, and only Forget removes it.
+    /// The account. It is kept until Forget, even if the keyring can't be read.
     identity: Option<Identity>,
-    /// What the client's rules and scripts read of it: the whole of what it
-    /// listens for.
+    /// The task of a sign-in.
+    signing: Option<Task>,
+    /// The link to approve it.
+    approve_at: Option<String>,
+    /// The task that checks the token.
+    checking: Option<Task>,
+    /// The task that renews the token when it is due.
+    renewal: Option<Task>,
+    /// The token is being renewed, so requests have to wait.
+    renewing: bool,
+    /// How often the token was renewed. A request that got a 401 waits for this
+    /// to change.
+    renewals: u64,
+
     watched: Watched,
-    /// The subscriptions what is watched needs and the token's scopes allow.
-    wanted: Vec<(Group, String)>,
-    /// Groups the token's scopes can't subscribe, and the scope each needs.
+    /// The subscriptions that are needed and allowed.
+    wanted: Vec<Wanted>,
+    /// The groups the sign-in doesn't allow, and the permission each needs.
     missing: Vec<(Group, &'static str)>,
-    /// This session's subscriptions by type. It only ever grows while the
-    /// socket lives, since Twitch retires a session's subscriptions with it
-    /// and a wear changes what is watched often.
+    /// The task that keeps the connection.
+    listening: Option<Task>,
+    /// The id of the EventSub session.
+    session: Option<String>,
+    /// The subscriptions of this session, by type. They are kept even when
+    /// nothing needs them, since what is needed changes with every avatar.
     subs: BTreeMap<String, Sub>,
-    /// A 401 on a create already renewed the token: another is a refusal.
-    subs_renewed: bool,
-    /// How long the next wait for a create is.
-    sub_backoff_ms: u32,
-    ws: Option<Socket>,
-    /// The socket a requested reconnect opened, until its welcome.
-    next_ws: Option<u64>,
-    keepalive_ms: u64,
-    /// How long the next wait before a socket opens is; none is the shortest.
-    backoff_ms: u32,
-    retry_armed: bool,
-    /// The renewal is being read or is out.
-    refreshing: bool,
-    /// Requests a renewal interrupted, each repeated once when it lands.
-    waiting: Vec<(Action, Request)>,
-    /// A device code has been asked for and Twitch hasn't answered.
-    device_asked: bool,
-    /// The sign-in that is waiting on the person: Twitch's code, the address
-    /// to approve at, and how often to ask.
-    device: Option<protocol::DeviceCode>,
-    /// The stream's own state, kept across events of other kinds.
-    stream_live: bool,
-    /// This session has read the stream's state already.
-    stream_asked: bool,
-    /// The last notifications' ids: Twitch delivers at least once, and both
-    /// sockets may carry one during a reconnect.
-    seen: VecDeque<String>,
+    /// It will connect again after a wait.
+    resting: bool,
+    /// The next wait. Zero stands for the shortest.
+    backoff: Duration,
+
+    /// The tasks sending actions.
+    actions: Vec<Task>,
     own_chat: VecDeque<OwnChat>,
+    stream_live: bool,
+    /// The ids of the latest events. Twitch can send one twice, for example on
+    /// both connections while it moves them.
+    seen: VecDeque<String>,
     last: Option<protocol::Fact>,
     error: Option<String>,
-    pending: HashMap<u64, Pending>,
-    next_id: u64,
-    /// What was last published, so an event that changes nothing costs nothing.
-    published: HashMap<&'static str, Value>,
-    shown_page: Option<Node>,
-    shown_status: Option<Status>,
+}
+
+/// Sends a request and returns the status and the JSON.
+async fn ask(cx: &Cx<Twitch>, request: HttpRequest) -> Result<(u16, Json), String> {
+    let answer = cx.http(request).await.map_err(|e| e.to_string())?;
+    let body = serde_json::from_str(&answer.body.into_text()).unwrap_or(Json::Null);
+    Ok((answer.status, body))
+}
+
+/// Twitch's reason for refusing a request, or `what` with the status.
+fn why(body: &Json, what: &str, status: u16) -> String {
+    protocol::parse_error(body).unwrap_or_else(|| format!("{what} ({status})"))
+}
+
+/// A form request without a token.
+fn form(url: &str, body: String) -> HttpRequest {
+    HttpRequest::post(url).body("application/x-www-form-urlencoded", body)
+}
+
+fn authorized(request: HttpRequest) -> HttpRequest {
+    request.header("Authorization", Header::Secret(SECRET_AUTH.to_owned()))
+}
+
+fn ms(ms: u32) -> Duration {
+    Duration::from_millis(ms.into())
+}
+
+/// The wait after `wait`.
+fn longer(wait: Duration) -> Duration {
+    (wait * 2).min(RETRY_MAX)
+}
+
+/// When to renew a token that lasts `life_ms`.
+fn renewal_in(life_ms: u64) -> Duration {
+    let wait = Duration::from_millis(life_ms).saturating_sub(REFRESH_LEAD);
+    wait.max(Duration::from_secs(1))
+}
+
+/// Gets a link from Twitch, shows it, and waits for the approval.
+async fn sign_in(cx: Cx<Twitch>) {
+    let body = protocol::device_body(CLIENT_ID, &Twitch::scopes());
+    let device = match ask(&cx, form(protocol::DEVICE_URL, body)).await {
+        Ok((200, body)) => protocol::parse_device(&body),
+        Ok((status, body)) => Err(why(&body, "The sign-in was refused", status)),
+        Err(why) => Err(why),
+    };
+    let token = match device {
+        Ok(device) => {
+            cx.with(|s| {
+                s.approve_at = Some(device.link.clone());
+                s.error = None;
+            });
+            cx.timeout(ms(device.expires_ms), approval(&cx, &device))
+                .await
+                .unwrap_or_else(|_| Err("The sign-in expired: connect again.".to_owned()))
+        }
+        Err(why) => Err(why),
+    };
+    cx.with(|s| {
+        s.cancel_sign_in();
+        match token {
+            Ok(token) => s.signed_in(&cx, &token),
+            Err(why) => s.failed(&cx, why),
+        }
+    });
+}
+
+/// Asks Twitch every few seconds until `device` is approved, refused or
+/// expired.
+async fn approval(cx: &Cx<Twitch>, device: &protocol::DeviceCode) -> Result<Token, String> {
+    let mut pace = ms(device.interval_ms);
+    loop {
+        cx.sleep(pace).await;
+        let body = protocol::device_token_body(CLIENT_ID, &Twitch::scopes(), &device.code);
+        let (status, body) = match ask(cx, form(protocol::TOKEN_URL, body)).await {
+            Ok(answer) => answer,
+            Err(why) => {
+                cx.with(|s| s.failed(cx, why));
+                continue;
+            }
+        };
+        if status == 200 {
+            return protocol::parse_token(&body);
+        }
+        let said = body.get("message").and_then(Json::as_str);
+        let said = said.unwrap_or_default().to_lowercase();
+        if status == 400 && said.contains("slow_down") {
+            pace += Duration::from_secs(5);
+        } else if status != 400 || !said.contains("authorization_pending") {
+            return Err(why(&body, "The sign-in was refused", status));
+        }
+    }
+}
+
+/// Checks the token in the keyring, if there is one.
+async fn check(cx: Cx<Twitch>) {
+    // A renewal that is running replaces the token.
+    let before = cx.with(|s| s.renewals);
+    cx.until(|s| !s.renewing).await;
+    // The keyring may just be locked, so the account is kept.
+    if cx.with(|s| s.renewals) == before && cx.load_secret(SECRET_AUTH).await.is_none() {
+        cx.with(|s| s.login = Login::Out);
+        return;
+    }
+    identify(cx).await;
+}
+
+/// Asks Twitch what the token is for, until it answers.
+async fn identify(cx: Cx<Twitch>) {
+    let (mut wait, mut renewed) = (RETRY, false);
+    loop {
+        let used = cx.with(|s| s.renewals);
+        // The one call that needs no client id.
+        let validate = authorized(HttpRequest::get(protocol::VALIDATE_URL));
+        let unknown = match ask(&cx, validate).await {
+            Ok((200, body)) => match protocol::parse_validate(&body) {
+                Ok(identity) => return cx.with(|s| s.checked(&cx, identity)),
+                Err(why) => why,
+            },
+            Ok((401, _)) if !renewed => {
+                newer_token(&cx, used).await;
+                renewed = true;
+                continue;
+            }
+            Ok((status, body)) => why(&body, "the check failed", status),
+            Err(why) => why,
+        };
+        cx.with(|s| s.failed(&cx, unknown));
+        cx.sleep(wait).await;
+        wait = longer(wait);
+    }
+}
+
+/// Waits until the token has been renewed more than `used` times. Signing out
+/// cancels whoever waits here.
+async fn newer_token(cx: &Cx<Twitch>, used: u64) {
+    cx.with(|s| {
+        if s.renewals == used {
+            s.renew(cx);
+        }
+    });
+    cx.until(|s| s.renewals > used).await;
+}
+
+/// The result of renewing a token.
+enum Renewal {
+    New(Token),
+    /// Twitch couldn't be reached, so the token may still be good.
+    Unknown(String),
+    Over(Login, String),
+}
+
+/// Renews the token after `wait`, and then each time it is about to expire.
+async fn keep_token(cx: Cx<Twitch>, mut wait: Duration) {
+    loop {
+        if !wait.is_zero() {
+            cx.sleep(wait).await;
+        }
+        cx.with(|s| s.renewing = true);
+        let renewal = renewal(&cx).await;
+        let next = cx.with(|s| match renewal {
+            Renewal::New(token) => {
+                s.renewed(&cx, &token);
+                Some(renewal_in(token.expires_ms))
+            }
+            Renewal::Unknown(why) => {
+                s.renewing = false;
+                s.failed(&cx, why);
+                Some(RETRY_MAX)
+            }
+            Renewal::Over(login, why) => {
+                s.signed_out(&cx, login, why);
+                None
+            }
+        });
+        match next {
+            Some(next) => wait = next,
+            None => return,
+        }
+    }
+}
+
+async fn renewal(cx: &Cx<Twitch>) -> Renewal {
+    // The keyring may just be locked.
+    let Some(refresh) = cx.load_secret(SECRET_REFRESH).await else {
+        let why = "The refresh token couldn't be read: press Reconnect.";
+        return Renewal::Over(Login::Out, why.to_owned());
+    };
+    let client = cx.with(|s| s.identity.as_ref().map(|i| i.client_id.clone()));
+    let Some(client) = client else {
+        let why = "The token was refused: connect again.";
+        return Renewal::Over(Login::Expired, why.to_owned());
+    };
+    let body = protocol::refresh_body(&client, &refresh);
+    match ask(cx, form(protocol::TOKEN_URL, body)).await {
+        Ok((200, body)) => match protocol::parse_token(&body) {
+            Ok(token) => Renewal::New(token),
+            Err(why) => Renewal::Unknown(why),
+        },
+        // The refresh token was used already or has expired.
+        Ok((status @ (400 | 401), body)) => Renewal::Over(
+            Login::Expired,
+            why(&body, "the renewal was refused", status),
+        ),
+        Ok((status, _)) => Renewal::Unknown(format!("the renewal failed ({status})")),
+        Err(why) => Renewal::Unknown(why),
+    }
+}
+
+/// Keeps a connection open while there is something to subscribe to. Twitch
+/// closes one without subscriptions after ten seconds.
+async fn listen(cx: Cx<Twitch>) {
+    loop {
+        cx.until(Twitch::usable).await;
+        let lost = session(&cx).await;
+        let wait = cx.with(|s| {
+            // The subscriptions ended with the connection. Those that were
+            // refused stay refused.
+            s.subs.retain(|_, sub| matches!(sub, Sub::Refused(_)));
+            s.session = None;
+            s.resting = true;
+            match lost {
+                Some(why) => s.failed(&cx, why),
+                None => cx.log("Disconnected"),
+            }
+            let wait = s.backoff.max(RETRY);
+            s.backoff = longer(wait);
+            wait
+        });
+        cx.sleep(wait).await;
+        cx.with(|s| s.resting = false);
+    }
+}
+
+/// One EventSub session, which can move to a new connection. Returns why it
+/// ended, if known.
+async fn session(cx: &Cx<Twitch>) -> Option<String> {
+    let mut socket = match welcomed(cx, protocol::WS_URL).await {
+        Ok(socket) => socket,
+        Err(why) => return why,
+    };
+    cx.with(|s| s.session = Some(socket.session.clone()));
+    let _beside = [
+        cx.spawn(read_live),
+        cx.spawn(|cx| async move {
+            cx.until(|s| s.events() == Events::Connected).await;
+            cx.with(|s| {
+                s.backoff = Duration::ZERO;
+                s.error = None;
+            });
+            cx.log("Connected");
+        }),
+    ];
+    let _creates = [(); SUB_WINDOW].map(|()| cx.spawn(subscribe));
+    loop {
+        let url = match notifications(cx, &socket).await {
+            Over::Lost(why) => return why,
+            Over::Moved(url) => url,
+        };
+        // Twitch moves the subscriptions. The old connection is used until
+        // the new one is welcomed.
+        let mut lost = false;
+        let old = async {
+            while let Over::Moved(_) = notifications(cx, &socket).await {}
+            lost = true;
+            cx.with(|s| s.session = None);
+            std::future::pending::<()>().await;
+        };
+        let Either::First(new) = race(welcomed(cx, &url), old).await else {
+            unreachable!("the old socket's reader never ends");
+        };
+        match new {
+            Ok(new) => {
+                cx.with(|s| s.session = Some(new.session.clone()));
+                socket = new;
+            }
+            Err(why) if lost => return why,
+            Err(_) => {}
+        }
+    }
+}
+
+/// Opens a connection and waits for Twitch's welcome.
+async fn welcomed(cx: &Cx<Twitch>, url: &str) -> Result<Socket, Option<String>> {
+    let opening = async {
+        let opened = cx.open(Endpoint::ws(url)).await;
+        let conn = opened.map_err(|e| Some(e.to_string()))?;
+        loop {
+            if let Frame::Welcome {
+                session,
+                keepalive_ms,
+            } = frame(cx, &conn).await?
+            {
+                let keepalive = Duration::from_millis(keepalive_ms);
+                return Ok(Socket {
+                    conn,
+                    session,
+                    quiet: keepalive.max(Duration::from_secs(10)) * 2,
+                });
+            }
+        }
+    };
+    cx.timeout(WELCOME, opening).await.unwrap_or(Err(None))
+}
+
+/// Waits for the next message.
+async fn frame(cx: &Cx<Twitch>, conn: &Conn) -> Result<Frame, Option<String>> {
+    loop {
+        let Data::Text(text) = conn.recv().await.map_err(|closed| closed.error)? else {
+            continue;
+        };
+        match protocol::parse_frame(&text) {
+            Ok(frame) => return Ok(frame),
+            Err(e) => cx.with(|s| s.failed(cx, format!("bad frame: {e}"))),
+        }
+    }
+}
+
+/// Why a connection is done.
+enum Over {
+    Lost(Option<String>),
+    /// Twitch wants the client to move to this address.
+    Moved(String),
+}
+
+/// Handles messages until the connection is done.
+async fn notifications(cx: &Cx<Twitch>, socket: &Socket) -> Over {
+    loop {
+        match cx.timeout(socket.quiet, frame(cx, &socket.conn)).await {
+            Err(_) => return Over::Lost(None),
+            Ok(Err(why)) => return Over::Lost(why),
+            Ok(Ok(Frame::Reconnect { url })) => return Over::Moved(url),
+            Ok(Ok(Frame::Notification { id, kind, event })) => {
+                cx.with(|s| s.notified(cx, id, &kind, &event));
+            }
+            Ok(Ok(Frame::Revocation { kind, status })) => {
+                cx.with(|s| s.subs.insert(kind, Sub::Refused(status)));
+            }
+            Ok(Ok(_)) => {}
+        }
+    }
+}
+
+/// Checks whether the stream is live, once per session, if something uses that.
+async fn read_live(cx: Cx<Twitch>) {
+    let request = cx.until_some(|s| {
+        let live = s.wanted.iter().any(|w| w.group == Group::Live);
+        let identity = s.identity.as_ref().filter(|_| live)?;
+        Some(s.helix("GET", &protocol::streams_url(&identity.id), None))
+    });
+    let request = request.await;
+    if let Ok((200, body)) = ask(&cx, request).await {
+        cx.with(|s| s.stream_live = protocol::parse_stream_live(&body));
+    }
+}
+
+/// Requests the subscriptions, one after the other. [`SUB_WINDOW`] of these run
+/// at the same time.
+async fn subscribe(cx: Cx<Twitch>) {
+    loop {
+        let wanted = cx.until_some(|s| {
+            let left = |w: &&Wanted| !s.subs.contains_key(w.kind);
+            s.wanted.iter().find(left).cloned()
+        });
+        let wanted = wanted.await;
+        let set = |sub| cx.with(|s| s.subs.insert(wanted.kind.to_owned(), sub));
+        let (mut wait, mut renewed) = (RETRY, false);
+        loop {
+            set(Sub::Sent);
+            let (used, create) = cx.until_some(|s| s.create(&wanted)).await;
+            match ask(&cx, create).await {
+                Ok((202 | 409, _)) => {
+                    set(Sub::Active);
+                    break;
+                }
+                Ok((401, _)) if !renewed => {
+                    newer_token(&cx, used).await;
+                    renewed = true;
+                    continue;
+                }
+                Ok((429 | 500.., _)) => {}
+                Ok((status, body)) => {
+                    set(Sub::Refused(why(&body, "refused", status)));
+                    break;
+                }
+                Err(why) => cx.with(|s| s.failed(&cx, why)),
+            }
+            set(Sub::Retrying);
+            cx.sleep(wait).await;
+            wait = longer(wait);
+        }
+    }
+}
+
+/// Sends an action. `said` is the text of a chat message.
+async fn act(cx: Cx<Twitch>, action: Action, request: HttpRequest, said: Option<String>) {
+    let sent = send(&cx, action, request).await;
+    cx.with(|s| {
+        if let Some(text) = said {
+            let id = sent.as_ref().ok().and_then(protocol::parse_sent_chat);
+            s.chat_answered(&text, id);
+        }
+        match sent {
+            Ok(_) => s.error = None,
+            Err(why) => s.failed(&cx, why),
+        }
+    });
+}
+
+/// Sends a request with the token. If Twitch answers 401, it waits for a new
+/// token and sends it once more.
+async fn send(cx: &Cx<Twitch>, action: Action, request: HttpRequest) -> Result<Json, String> {
+    let (what, scope) = action.names();
+    let mut renewed = false;
+    loop {
+        let used = cx.with(|s| s.renewals);
+        let (status, body) = ask(cx, request.clone()).await?;
+        return match status {
+            200 | 202 | 204 => Ok(body),
+            401 if renewed => Err(format!("{what} was refused after the token was renewed")),
+            401 => {
+                newer_token(cx, used).await;
+                renewed = true;
+                continue;
+            }
+            403 => Err(format!("{what} needs the token's {scope} scope")),
+            _ => Err(why(&body, &format!("{what} refused"), status)),
+        };
+    }
 }
 
 impl Twitch {
-    /// The client the held token was issued to: every Helix call names it.
-    fn client_id(&self) -> Option<&str> {
-        self.identity.as_ref().map(|i| i.client_id.as_str())
+    /// Shows and logs a problem.
+    fn failed(&mut self, cx: &Cx<Self>, why: String) {
+        cx.log(&why);
+        self.error = Some(why);
     }
 
-    /// The account an action speaks for, while the token may still be good.
-    fn account(&self) -> Option<Identity> {
+    /// The account, unless the token has expired.
+    fn account(&self) -> Option<&Identity> {
         self.identity
-            .clone()
+            .as_ref()
             .filter(|_| matches!(self.login, Login::In | Login::Checking))
     }
 
-    /// Every scope this build may ever ask for, so a rule added later does not
-    /// send the person through Twitch's consent again.
+    /// Every permission the extension can use. Asking for all of them once
+    /// avoids another sign-in when a mapping needs a new one.
     fn scopes() -> String {
         let mut set: Vec<&'static str> = GROUPS.iter().filter_map(|g| g.scope()).collect();
         for scope in [
@@ -384,307 +760,83 @@ impl Twitch {
         set.join(" ")
     }
 
-    /// Starts a device authorization: Twitch answers with a code this build
-    /// polls and an address the person opens, code included. No redirect, no
-    /// secret, nothing typed.
-    fn start_device(&mut self, out: &mut Vec<Command>) {
-        if self.device.is_some() || self.device_asked {
-            return;
+    /// A request with the token and the client id.
+    fn helix(&self, method: &str, url: &str, body: Option<String>) -> HttpRequest {
+        let mut request = HttpRequest::new(method, url);
+        if let Some(identity) = &self.identity {
+            request = request.header("Client-Id", identity.client_id.as_str());
         }
-        self.device_asked = true;
-        self.error = None;
-        self.form(
-            out,
-            protocol::DEVICE_URL,
-            protocol::device_body(CLIENT_ID, &Self::scopes()),
-            Pending::Device,
-        );
-    }
-
-    /// Asks whether the person has approved the waiting code yet.
-    fn poll_device(&mut self, out: &mut Vec<Command>) {
-        let Some(code) = self.device.as_ref().map(|d| d.code.clone()) else {
-            return;
-        };
-        self.form(
-            out,
-            protocol::TOKEN_URL,
-            protocol::device_token_body(CLIENT_ID, &Self::scopes(), &code),
-            Pending::DeviceToken,
-        );
-    }
-
-    /// A form-encoded POST that carries no token.
-    fn form(&mut self, out: &mut Vec<Command>, url: &str, body: String, pending: Pending) {
-        self.next_id += 1;
-        let id = self.next_id;
-        out.push(Command::Http {
-            id,
-            method: "POST".into(),
-            url: url.into(),
-            headers: vec![(
-                "Content-Type".to_owned(),
-                Header::Text("application/x-www-form-urlencoded".to_owned()),
-            )],
-            body: Some(Data::Text(body)),
-        });
-        self.pending.insert(id, pending);
-    }
-
-    /// The sign-in was cancelled or expired: stop asking, and what is out
-    /// finds nothing when it answers.
-    fn cancel_device(&mut self, out: &mut Vec<Command>) {
-        self.device = None;
-        self.device_asked = false;
-        self.pending
-            .retain(|_, p| !matches!(p, Pending::Device | Pending::DeviceToken));
-        cancel(out, &["device-poll", "device-expire"]);
-    }
-
-    /// Asks `method url` with the token's client id, the bearer when `auth`,
-    /// and `body` in `content`.
-    fn request(
-        &mut self,
-        out: &mut Vec<Command>,
-        method: &str,
-        url: &str,
-        auth: bool,
-        content: Option<(&'static str, String)>,
-        pending: Pending,
-    ) {
-        self.next_id += 1;
-        let id = self.next_id;
-        let mut headers = Vec::new();
-        if let Some(client) = self.client_id() {
-            headers.push(("Client-Id".to_owned(), Header::Text(client.to_owned())));
+        let request = authorized(request);
+        match body {
+            Some(body) => request.body("application/json", body),
+            None => request,
         }
-        if auth {
-            headers.push((
-                "Authorization".to_owned(),
-                Header::Secret(SECRET_AUTH.to_owned()),
-            ));
-        }
-        let body = content.map(|(kind, body)| {
-            headers.push(("Content-Type".to_owned(), Header::Text(kind.to_owned())));
-            Data::Text(body)
+    }
+
+    /// The request for a subscription, and how often the token was renewed.
+    /// `None` while there is no session or the token is being renewed.
+    fn create(&self, wanted: &Wanted) -> Option<(u64, HttpRequest)> {
+        let session = self.session.as_ref().filter(|_| !self.renewing)?;
+        let body = serde_json::json!({
+            "type": wanted.kind,
+            "version": wanted.version.to_string(),
+            "condition": wanted.condition,
+            "transport": { "method": "websocket", "session_id": session }
         });
-        out.push(Command::Http {
-            id,
-            method: method.to_owned(),
-            url: url.to_owned(),
-            headers,
-            body,
-        });
-        self.pending.insert(id, pending);
+        let body = Some(body.to_string());
+        let create = self.helix("POST", protocol::SUBSCRIPTIONS_URL, body);
+        Some((self.renewals, create))
     }
 
-    /// Sends an action, keeping what a renewal needs to repeat it.
-    fn act(
-        &mut self,
-        out: &mut Vec<Command>,
-        action: Action,
-        method: &str,
-        url: &str,
-        content: Option<(&'static str, String)>,
-    ) {
-        self.send_action(
-            out,
-            action,
-            Request {
-                method: method.to_owned(),
-                url: url.to_owned(),
-                content,
-            },
-            false,
-        );
-    }
-
-    fn send_action(
-        &mut self,
-        out: &mut Vec<Command>,
-        action: Action,
-        request: Request,
-        retried: bool,
-    ) {
-        self.request(
-            out,
-            &request.method.clone(),
-            &request.url.clone(),
-            true,
-            request.content.clone(),
-            Pending::Action {
-                action,
-                request,
-                retried,
-            },
-        );
-    }
-
-    /// Asks what the held token is: the client it was issued to, the account,
-    /// its scopes and its life. The one call that needs no client id.
-    fn validate(&mut self, out: &mut Vec<Command>) {
-        self.next_id += 1;
-        let id = self.next_id;
-        out.push(Command::Http {
-            id,
-            method: "GET".into(),
-            url: protocol::VALIDATE_URL.into(),
-            headers: vec![(
-                "Authorization".to_owned(),
-                Header::Secret(SECRET_AUTH.to_owned()),
-            )],
-            body: None,
-        });
-        self.pending.insert(id, Pending::Validate);
-    }
-
-    /// Opens the EventSub socket. A welcome that never comes counts as the
-    /// socket lost.
-    fn connect(&mut self, out: &mut Vec<Command>) {
-        self.next_id += 1;
-        let id = self.next_id;
-        self.ws = Some(Socket { id, session: None });
-        out.push(Command::Open {
-            id,
-            to: Endpoint::Ws {
-                url: protocol::WS_URL.to_owned(),
-            },
-        });
-        out.push(Command::Timer {
-            id: "watchdog".into(),
-            after_ms: WELCOME_MS,
-        });
-    }
-
-    /// The socket is gone without a reconnect to replace it. What it held is
-    /// gone with it, what Twitch refused stays refused, and another opens
-    /// after a wait that grows until one holds.
-    fn lost_socket(&mut self, out: &mut Vec<Command>) {
-        self.forget_session(out);
-        let wait = self.backoff_ms.max(RETRY_MS);
-        self.backoff_ms = wait.saturating_mul(2).min(RETRY_MAX_MS);
-        self.retry_armed = true;
-        out.push(Command::Timer {
-            id: "retry".into(),
-            after_ms: wait,
-        });
-    }
-
-    fn forget_session(&mut self, out: &mut Vec<Command>) {
-        self.subs.retain(|_, s| matches!(s, Sub::Refused(_)));
-        self.pending
-            .retain(|_, p| !matches!(p, Pending::Subscribe { .. } | Pending::Stream));
-        self.stream_asked = false;
-        cancel(out, &["watchdog", "sub-retry"]);
-    }
-
-    /// Closes every socket and forgets everything they held.
-    fn drop_link(&mut self, out: &mut Vec<Command>) {
-        for id in self
-            .ws
-            .take()
-            .map(|w| w.id)
-            .into_iter()
-            .chain(self.next_ws.take())
-        {
-            out.push(Command::Close { id });
-        }
-        self.forget_session(out);
-        self.subs.clear();
-        self.subs_renewed = false;
-        self.backoff_ms = 0;
-        self.sub_backoff_ms = 0;
-        self.retry_armed = false;
-        cancel(out, &["retry"]);
-    }
-
-    /// Brings what exists in line with what is wanted, after every event: the
-    /// socket opens when something can be subscribed, never otherwise, since
-    /// Twitch closes one with no subscription after ten seconds.
-    fn reconcile(&mut self, out: &mut Vec<Command>) {
+    /// Works out which subscriptions are needed and allowed.
+    fn want(&mut self) {
         self.wanted.clear();
         self.missing.clear();
-        if self.login != Login::In {
-            return;
-        }
-        let Some(identity) = self.identity.clone() else {
+        let Some(identity) = self.identity.as_ref().filter(|_| self.login == Login::In) else {
             return;
         };
-        let groups = self.watched.groups();
-        let mut creates = Vec::new();
-        for &group in &groups {
-            if let Some(scope) = group
-                .scope()
-                .filter(|scope| !identity.scopes.iter().any(|held| held == scope))
-            {
+        for group in self.watched.groups() {
+            let held = |scope: &&str| identity.scopes.iter().any(|held| held == scope);
+            if let Some(scope) = group.scope().filter(|scope| !held(scope)) {
                 self.missing.push((group, scope));
                 continue;
             }
-            for (kind, version, condition) in group.subscriptions(&identity.id) {
-                self.wanted.push((group, kind.to_owned()));
-                self.subs.entry(kind.to_owned()).or_insert(Sub::Queued);
-                creates.push((kind, version, condition));
-            }
-        }
-        let usable = self
-            .wanted
-            .iter()
-            .any(|(_, kind)| !matches!(self.subs[kind], Sub::Refused(_)));
-        if usable && self.ws.is_none() && self.next_ws.is_none() && !self.retry_armed {
-            self.connect(out);
-        }
-        let Some(session) = self.ws.as_ref().and_then(|w| w.session.clone()) else {
-            return;
-        };
-        if groups.contains(&Group::Live) && !self.stream_asked {
-            self.stream_asked = true;
-            let url = protocol::streams_url(&identity.id);
-            self.request(out, "GET", &url, true, None, Pending::Stream);
-        }
-        // A create sent now would carry the token being replaced.
-        if self.refreshing {
-            return;
-        }
-        let sent = self.subs.values().filter(|s| **s == Sub::Sent).count();
-        let mut room = SUB_WINDOW.saturating_sub(sent);
-        for (kind, version, condition) in creates {
-            if room == 0 {
-                break;
-            }
-            if self.subs[kind] != Sub::Queued {
-                continue;
-            }
-            room -= 1;
-            self.subs.insert(kind.to_owned(), Sub::Sent);
-            let body = serde_json::json!({
-                "type": kind,
-                "version": version.to_string(),
-                "condition": condition,
-                "transport": { "method": "websocket", "session_id": session }
-            })
-            .to_string();
-            self.request(
-                out,
-                "POST",
-                protocol::SUBSCRIPTIONS_URL,
-                true,
-                Some(("application/json", body)),
-                Pending::Subscribe {
-                    kind: kind.to_owned(),
-                },
-            );
+            let subscriptions = group.subscriptions(&identity.id).into_iter();
+            self.wanted
+                .extend(subscriptions.map(|(kind, version, condition)| Wanted {
+                    group,
+                    kind,
+                    version,
+                    condition,
+                }));
         }
     }
 
-    /// What the socket and its subscriptions come to.
+    /// Whether there is anything to subscribe to.
+    fn usable(&self) -> bool {
+        let refused = |w: &Wanted| matches!(self.subs.get(w.kind), Some(Sub::Refused(_)));
+        self.wanted.iter().any(|w| !refused(w))
+    }
+
+    /// Starts over with a new connection, including what Twitch refused.
+    fn relisten(&mut self, cx: &Cx<Self>) {
+        self.subs.clear();
+        self.session = None;
+        self.resting = false;
+        self.backoff = Duration::ZERO;
+        self.want();
+        self.listening = Some(cx.spawn(listen));
+    }
+
+    /// The state of the events, to show.
     fn events(&self) -> Events {
-        let active = |kind: &String| self.subs.get(kind) == Some(&Sub::Active);
+        let active = |w: &Wanted| self.subs.get(w.kind) == Some(&Sub::Active);
         let nothing_wanted = self.wanted.is_empty() && self.missing.is_empty();
-        if self.ws.as_ref().is_some_and(|w| w.session.is_some()) {
+        if self.session.is_some() {
             if !self.subs.values().any(|s| *s == Sub::Active) && nothing_wanted {
                 return Events::Idle;
             }
-            let all = self.missing.is_empty() && self.wanted.iter().all(|(_, k)| active(k));
+            let all = self.missing.is_empty() && self.wanted.iter().all(active);
             return match all {
                 true => Events::Connected,
                 false => Events::Waiting,
@@ -693,94 +845,23 @@ impl Twitch {
         if nothing_wanted {
             return Events::Idle;
         }
-        let usable = self
-            .wanted
-            .iter()
-            .any(|(_, kind)| !matches!(self.subs.get(kind), Some(Sub::Refused(_))));
-        match usable {
+        match self.usable() {
             true => Events::Connecting,
             false => Events::Waiting,
         }
     }
 
-    /// Publishes what changed since the last publish, of what the module is.
-    fn publish(&mut self, events: Events, out: &mut Vec<Command>) {
-        let fact = self.last.clone().unwrap_or_default();
-        let mut fields = vec![
-            (
-                "connected",
-                Value::Bool(self.login == Login::In && events == Events::Connected),
-            ),
-            ("live", Value::Bool(self.stream_live)),
-            (
-                "user",
-                Value::Text(
-                    self.identity
-                        .as_ref()
-                        .map(|i| i.login.clone())
-                        .unwrap_or_default(),
-                ),
-            ),
-            ("event", Value::Text(fact.kind.clone())),
-            ("user_name", Value::Text(fact.user.clone())),
-            ("message", Value::Text(fact.message.clone())),
-            ("reward", Value::Text(fact.reward.clone())),
-            ("input", Value::Text(fact.input.clone())),
-            ("poll_title", Value::Text(fact.title.clone())),
-            ("poll_status", Value::Text(fact.status.clone())),
-            ("poll_winner", Value::Text(fact.winner.clone())),
-            ("poll_votes", Value::Number(fact.votes)),
-            ("error", Value::Text(self.error.clone().unwrap_or_default())),
-        ];
-        for (name, value) in [
-            ("bits", fact.bits),
-            ("tier", fact.tier),
-            ("months", fact.months),
-            ("viewers", fact.viewers),
-            ("hype_level", fact.level),
-            ("hype_progress", fact.progress),
-            ("hype_goal", fact.goal),
-        ] {
-            fields.push((name, Value::Number(value)));
-        }
-        for (name, value) in fields {
-            if self.published.get(name) != Some(&value) {
-                self.published.insert(name, value.clone());
-                out.push(Command::Field {
-                    name: name.to_owned(),
-                    value,
-                });
-            }
-        }
-        let snapshot = self.snapshot(events);
-        let view = page::view(&snapshot);
-        let status = page::bar(&snapshot);
-        if self.shown_page.as_ref() != Some(&view) {
-            self.shown_page = Some(view.clone());
-            out.push(Command::Page {
-                page: PAGE.into(),
-                view,
-            });
-        }
-        if self.shown_status.as_ref() != Some(&status) {
-            self.shown_status = Some(status.clone());
-            out.push(Command::Status(Some(status)));
-        }
-    }
-
-    /// What the page and the status bar read.
+    /// What the page shows.
     fn snapshot(&self, events: Events) -> Snapshot<'_> {
-        let state = |kind: &String| self.subs.get(kind);
+        let state = |w: &Wanted| self.subs.get(w.kind);
         let mut listening: Vec<Group> = Vec::new();
         let mut refused: Vec<(Group, &str)> = Vec::new();
-        for (group, _) in &self.wanted {
-            let kinds = || self.wanted.iter().filter(|(g, _)| g == group);
-            if !listening.contains(group)
-                && kinds().all(|(_, kind)| state(kind) == Some(&Sub::Active))
-            {
+        for Wanted { group, .. } in &self.wanted {
+            let kinds = || self.wanted.iter().filter(|w| w.group == *group);
+            if !listening.contains(group) && kinds().all(|w| state(w) == Some(&Sub::Active)) {
                 listening.push(*group);
             }
-            if let Some(why) = kinds().find_map(|(_, kind)| match state(kind) {
+            if let Some(why) = kinds().find_map(|w| match state(w) {
                 Some(Sub::Refused(why)) => Some(why.as_str()),
                 _ => None,
             }) {
@@ -789,350 +870,43 @@ impl Twitch {
                 }
             }
         }
-        let count = |wanted: fn(&Sub) -> bool| {
+        let count = |sub: Sub| {
             self.wanted
                 .iter()
-                .filter(|(_, kind)| state(kind).is_some_and(wanted))
+                .filter(|w| state(w) == Some(&sub))
                 .count()
         };
         Snapshot {
             login: self.login,
             events,
             who: self.identity.as_ref().map(|i| i.login.as_str()),
-            device: self.device.as_ref().map(|d| d.link.as_str()),
-            device_asked: self.device_asked,
+            approve_at: self.approve_at.as_deref(),
+            signing: self.signing.is_some(),
             listening,
             refused,
-            active: count(|s| *s == Sub::Active),
+            active: count(Sub::Active),
             total: self.wanted.len(),
-            busy: count(|s| *s == Sub::Retrying) > 0,
-            retry_armed: self.retry_armed,
+            busy: count(Sub::Retrying) > 0,
+            resting: self.resting,
             missing: &self.missing,
             last: self.last.as_ref(),
             error: self.error.as_deref(),
         }
     }
 
-    /// Answers an action that can't run now.
-    fn refuse(&mut self, out: &mut Vec<Command>, id: u64, why: &str) {
-        self.error = Some(why.to_owned());
-        out.push(Command::Reply {
-            id,
-            value: Value::Bool(false),
-        });
-    }
-
-    /// One event, as the work it implies.
-    fn step(&mut self, event: Event, out: &mut Vec<Command>) {
-        match event {
-            Event::Start => {
-                self.login = Login::Checking;
-                // The identity first: a renewal needs the client id it holds,
-                // and it is read before the token is checked.
-                out.push(Command::Load {
-                    key: K_IDENTITY.into(),
-                });
-            }
-            Event::Watched { fields, signals } => self.watched = Watched { fields, signals },
-            Event::Loaded { key, value } if key == K_IDENTITY => {
-                self.identity = value.and_then(|t| serde_json::from_str(&t).ok());
-                out.push(Command::LoadSecret {
-                    slot: SECRET_AUTH.into(),
-                });
-            }
-            Event::SecretLoaded { slot, value } if slot == SECRET_AUTH => {
-                if self.login != Login::Checking {
-                    return;
-                }
-                match value {
-                    // A token is held: ask what it is. None may be a keyring
-                    // that can't be read now, so nothing is forgotten.
-                    Some(_) => self.validate(out),
-                    None => self.login = Login::Out,
-                }
-            }
-            Event::SecretLoaded { slot, value } if slot == SECRET_REFRESH => {
-                if !self.refreshing {
-                    return;
-                }
-                // None may be a keyring that can't be read now: nothing is
-                // known against the sign-in.
-                let Some(refresh) = value else {
-                    let why = "The refresh token couldn't be read: press Reconnect.";
-                    self.signed_out(out, Login::Out, why.into());
-                    return;
-                };
-                let Some(client) = self.client_id().map(str::to_owned) else {
-                    let why = "The token was refused: connect again.";
-                    self.signed_out(out, Login::Expired, why.into());
-                    return;
-                };
-                self.request(
-                    out,
-                    "POST",
-                    protocol::TOKEN_URL,
-                    false,
-                    Some((
-                        "application/x-www-form-urlencoded",
-                        protocol::refresh_body(&client, &refresh),
-                    )),
-                    Pending::Refresh,
-                );
-            }
-            Event::Http { id, response } => {
-                if let Some(pending) = self.pending.remove(&id) {
-                    self.answered(out, pending, response);
-                }
-            }
-            Event::Received { id, data } => {
-                let Data::Text(text) = data else {
-                    return;
-                };
-                match protocol::parse_frame(&text) {
-                    Ok(frame) => self.frame(id, frame, out),
-                    Err(e) => self.error = Some(format!("bad frame: {e}")),
-                }
-            }
-            Event::Closed { id, error } => {
-                if self.next_ws == Some(id) {
-                    self.next_ws = None;
-                    if self.ws.is_some() {
-                        return;
-                    }
-                } else if self.ws.as_ref().is_some_and(|w| w.id == id) {
-                    self.ws = None;
-                    if self.next_ws.is_some() {
-                        return;
-                    }
-                } else {
-                    return;
-                }
-                if let Some(why) = error {
-                    self.error = Some(why);
-                }
-                self.lost_socket(out);
-            }
-            Event::Timer { id, .. } => match id.as_str() {
-                "device-poll" => self.poll_device(out),
-                "device-expire" => {
-                    self.cancel_device(out);
-                    self.error = Some("The sign-in expired: connect again.".into());
-                }
-                "after-token" => self.validate(out),
-                "refresh" => self.refresh(out),
-                "retry" => self.retry_armed = false,
-                "sub-retry" => {
-                    for sub in self.subs.values_mut().filter(|s| **s == Sub::Retrying) {
-                        *sub = Sub::Queued;
-                    }
-                }
-                "watchdog" => {
-                    // Nothing for two keepalives: the socket only looks open.
-                    if self.ws.is_none() && self.next_ws.is_none() {
-                        return;
-                    }
-                    for id in self
-                        .ws
-                        .take()
-                        .map(|w| w.id)
-                        .into_iter()
-                        .chain(self.next_ws.take())
-                    {
-                        out.push(Command::Close { id });
-                    }
-                    self.lost_socket(out);
-                }
-                _ => {}
-            },
-            Event::Ui { event, .. } => self.ui(event, out),
-            Event::Call {
-                id,
-                ref method,
-                args,
-                ..
-            } => out.extend(self.call(id, method, &args)),
-            _ => {}
-        }
-    }
-
-    /// What an answer to `pending` means.
-    fn answered(
-        &mut self,
-        out: &mut Vec<Command>,
-        pending: Pending,
-        response: Result<vrc_we_sdk::HttpResponse, String>,
-    ) {
-        let (status, parsed) = match response {
-            Ok(r) => {
-                let body = match r.body {
-                    Data::Text(t) => t,
-                    Data::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
-                };
-                (r.status, serde_json::from_str(&body).unwrap_or(Json::Null))
-            }
-            Err(e) => {
-                self.unreachable(out, pending, e);
-                return;
-            }
-        };
-        match pending {
-            Pending::Validate => match (status, protocol::parse_validate(&parsed)) {
-                (200, Ok(identity)) => {
-                    let life = identity.expires_ms.saturating_sub(REFRESH_LEAD_MS);
-                    out.push(Command::Timer {
-                        id: "refresh".into(),
-                        after_ms: u32::try_from(life.max(1_000)).unwrap_or(u32::MAX),
-                    });
-                    out.push(Command::Store {
-                        key: K_IDENTITY.into(),
-                        value: serde_json::to_string(&identity).unwrap_or_default(),
-                    });
-                    self.identity = Some(identity);
-                    self.login = Login::In;
-                    self.error = None;
-                }
-                // The token is dead: renew it from what the identity and the
-                // refresh slot hold, or ask for a new one.
-                (401, _) => self.refresh(out),
-                (_, Err(e)) => self.check_again(out, e),
-                _ => {
-                    let why = protocol::parse_error(&parsed)
-                        .unwrap_or_else(|| format!("the check failed ({status})"));
-                    self.check_again(out, why);
-                }
-            },
-            Pending::Refresh => match (status, protocol::parse_token(&parsed)) {
-                (200, Ok(token)) => {
-                    self.refreshing = false;
-                    self.error = None;
-                    self.accepted(out, token);
-                }
-                // Twitch refused the renewal itself (`invalid_grant` once the
-                // refresh token is spent, which a public client's is after 30
-                // days): say what it said, and ask for a new token.
-                (400 | 401, _) => {
-                    let why = protocol::parse_error(&parsed)
-                        .unwrap_or_else(|| format!("the renewal was refused ({status})"));
-                    self.signed_out(out, Login::Expired, why);
-                }
-                // Anything else says nothing of the token.
-                _ => {
-                    let why = format!("the renewal failed ({status})");
-                    self.renew_again(out, why);
-                }
-            },
-            Pending::Device => {
-                self.device_asked = false;
-                match (status, protocol::parse_device(&parsed)) {
-                    (200, Ok(device)) => {
-                        let (interval, expires) = (device.interval_ms, device.expires_ms);
-                        self.device = Some(device);
-                        self.error = None;
-                        out.push(Command::Timer {
-                            id: "device-poll".into(),
-                            after_ms: interval,
-                        });
-                        out.push(Command::Timer {
-                            id: "device-expire".into(),
-                            after_ms: expires,
-                        });
-                    }
-                    (_, Ok(_)) => {
-                        self.error = Some(
-                            protocol::parse_error(&parsed)
-                                .unwrap_or_else(|| format!("The sign-in was refused ({status})")),
-                        );
-                    }
-                    (_, Err(e)) => self.error = Some(e),
-                }
-            }
-            Pending::DeviceToken => self.device_answered(out, status, &parsed),
-            Pending::Subscribe { kind } => {
-                let sub = match status {
-                    202 | 409 => {
-                        self.subs_renewed = false;
-                        Sub::Active
-                    }
-                    401 if !self.subs_renewed => {
-                        self.subs_renewed = true;
-                        self.refresh(out);
-                        Sub::Queued
-                    }
-                    429 | 500.. => self.retry_sub(out),
-                    _ => Sub::Refused(
-                        protocol::parse_error(&parsed)
-                            .unwrap_or_else(|| format!("answered {status}")),
-                    ),
-                };
-                if self.subs.contains_key(&kind) {
-                    self.subs.insert(kind, sub);
-                }
-            }
-            Pending::Stream => {
-                if status == 200 {
-                    self.stream_live = protocol::parse_stream_live(&parsed);
-                }
-            }
-            Pending::Action {
-                action,
-                request,
-                retried,
-            } => self.sent(out, status, &parsed, action, request, retried),
-        }
-    }
-
-    /// `pending` never reached Twitch.
-    fn unreachable(&mut self, out: &mut Vec<Command>, pending: Pending, why: String) {
-        match pending {
-            Pending::Validate => self.check_again(out, why),
-            Pending::Refresh => self.renew_again(out, why),
-            Pending::Subscribe { kind } => {
-                let sub = self.retry_sub(out);
-                if self.subs.contains_key(&kind) {
-                    self.subs.insert(kind, sub);
-                }
-                self.error = Some(why);
-            }
-            Pending::Device => {
-                self.device_asked = false;
-                self.error = Some(why);
-            }
-            // The next poll or the next session asks again.
-            Pending::DeviceToken => {
-                let wait = self.device.as_ref().map_or(5_000, |d| d.interval_ms);
-                out.push(Command::Timer {
-                    id: "device-poll".into(),
-                    after_ms: wait,
-                });
-                self.error = Some(why);
-            }
-            Pending::Stream => {}
-            Pending::Action {
-                action, request, ..
-            } => {
-                if action == Action::Chat {
-                    self.chat_answered(&request, None);
-                }
-                self.error = Some(why);
-            }
-        }
-    }
-
-    /// Twitch answered a chat message it was asked to send: the id it gave
-    /// the message, none when it sent nothing.
-    fn chat_answered(&mut self, request: &Request, id: Option<String>) {
-        let Some(text) = request
-            .content
-            .as_ref()
-            .and_then(|(_, body)| protocol::chat_text(body))
-        else {
-            return;
-        };
-        let Some(at) = self
+    /// Records the id of a sent chat message, or removes it if Twitch dropped
+    /// it.
+    fn chat_answered(&mut self, text: &str, id: Option<String>) {
+        if let Some(at) = self
             .own_chat
             .iter()
-            .position(|c| c.id.is_none() && c.text == text)
-        else {
+            .position(|c| c.id.is_some() && c.id == id)
+        {
+            self.own_chat.remove(at);
+            return;
+        }
+        let unanswered = |c: &OwnChat| c.id.is_none() && c.text == text;
+        let Some(at) = self.own_chat.iter().position(unanswered) else {
             return;
         };
         match id {
@@ -1143,8 +917,8 @@ impl Twitch {
         }
     }
 
-    /// Whether `fact` is the echo of a chat message it sent: by the id
-    /// Twitch gave it, or by its text while Twitch hasn't answered yet.
+    /// Whether an event is a chat message the extension sent. Until Twitch has
+    /// answered with its id, the text is compared.
     fn own_echo(&mut self, fact: &protocol::Fact) -> bool {
         let mine = self
             .identity
@@ -1159,602 +933,351 @@ impl Twitch {
         }) else {
             return false;
         };
-        self.own_chat.remove(at);
+        match self.own_chat[at].id {
+            Some(_) => drop(self.own_chat.remove(at)),
+            None => self.own_chat[at].id = Some(fact.id.clone()),
+        }
         true
     }
 
-    /// Twitch couldn't say what the token is: nothing is known against it, so
-    /// the check goes again.
-    fn check_again(&mut self, out: &mut Vec<Command>, why: String) {
-        self.error = Some(why);
-        let wait = self.backoff_ms.max(RETRY_MS);
-        self.backoff_ms = wait.saturating_mul(2).min(RETRY_MAX_MS);
-        out.push(Command::Timer {
-            id: "after-token".into(),
-            after_ms: wait,
-        });
+    /// The token was checked and is valid.
+    fn checked(&mut self, cx: &Cx<Self>, identity: Identity) {
+        if !self.renewing {
+            self.renew_in(cx, renewal_in(identity.expires_ms));
+        }
+        let stored = serde_json::to_string(&identity).unwrap_or_default();
+        cx.store(K_IDENTITY, stored);
+        cx.log(format!("Signed in as {}", identity.login));
+        self.identity = Some(identity);
+        self.login = Login::In;
+        self.error = None;
+        self.want();
     }
 
-    /// The renewal didn't reach an answer: what it interrupted keeps waiting.
-    fn renew_again(&mut self, out: &mut Vec<Command>, why: String) {
-        self.refreshing = false;
-        self.error = Some(why);
-        out.push(Command::Timer {
-            id: "refresh".into(),
-            after_ms: RETRY_MAX_MS,
-        });
-    }
-
-    /// A create goes again after a wait that grows until the socket holds.
-    fn retry_sub(&mut self, out: &mut Vec<Command>) -> Sub {
-        let wait = self.sub_backoff_ms.max(RETRY_MS);
-        self.sub_backoff_ms = wait.saturating_mul(2).min(RETRY_MAX_MS);
-        out.push(Command::Timer {
-            id: "sub-retry".into(),
-            after_ms: wait,
-        });
-        Sub::Retrying
-    }
-
-    /// Whether the person has approved the waiting code yet.
-    fn device_answered(&mut self, out: &mut Vec<Command>, status: u16, parsed: &Json) {
-        match status {
-            200 => match protocol::parse_token(parsed) {
-                Ok(token) => {
-                    self.cancel_device(out);
-                    self.store_token(out, &token);
-                    // Another account's token may be replacing this one's: the
-                    // socket's subscriptions go with it. The token is in the
-                    // keyring now; a beat later the check names the account.
-                    self.drop_link(out);
-                    self.pending
-                        .retain(|_, p| !matches!(p, Pending::Validate | Pending::Refresh));
-                    self.refreshing = false;
-                    self.login = Login::Checking;
-                    self.identity = None;
-                    self.error = None;
-                    out.push(Command::Timer {
-                        id: "after-token".into(),
-                        after_ms: 500,
-                    });
-                }
-                Err(e) => self.error = Some(e),
-            },
-            400 => {
-                let why = parsed
-                    .get("message")
-                    .and_then(Json::as_str)
-                    .unwrap_or_default()
-                    .to_lowercase();
-                if why.contains("authorization_pending") {
-                    let wait = self.device.as_ref().map_or(5_000, |d| d.interval_ms);
-                    out.push(Command::Timer {
-                        id: "device-poll".into(),
-                        after_ms: wait,
-                    });
-                } else if why.contains("slow_down") {
-                    let wait = self.device.as_mut().map_or(10_000, |d| {
-                        d.interval_ms = d.interval_ms.saturating_add(5_000);
-                        d.interval_ms
-                    });
-                    out.push(Command::Timer {
-                        id: "device-poll".into(),
-                        after_ms: wait,
-                    });
-                } else {
-                    let why = protocol::parse_error(parsed)
-                        .unwrap_or_else(|| "the sign-in expired".to_owned());
-                    self.cancel_device(out);
-                    self.error = Some(why);
-                }
-            }
-            _ => {
-                let why = protocol::parse_error(parsed)
-                    .unwrap_or_else(|| format!("the sign-in was refused ({status})"));
-                self.cancel_device(out);
-                self.error = Some(why);
-            }
+    /// Renews the token now, unless that is happening already.
+    fn renew(&mut self, cx: &Cx<Self>) {
+        if !self.renewing {
+            self.renewing = true;
+            self.renew_in(cx, Duration::ZERO);
         }
     }
 
-    /// Reads the token a renewal carried: keeps it, and what it interrupted
-    /// goes again, once, since Twitch refused that before doing anything. A
-    /// renewal changes nothing the socket is holding.
-    fn accepted(&mut self, out: &mut Vec<Command>, token: Token) {
-        self.store_token(out, &token);
-        // A renewal answers with the token's own scopes: the held identity
-        // follows them, so a group that came into scope starts listening.
+    fn renew_in(&mut self, cx: &Cx<Self>, wait: Duration) {
+        self.renewal = Some(cx.spawn(move |cx| keep_token(cx, wait)));
+    }
+
+    /// Stores a renewed token. The connection isn't affected.
+    fn renewed(&mut self, cx: &Cx<Self>, token: &Token) {
+        store_token(cx, token);
+        cx.log("Token renewed");
+        self.renewing = false;
+        self.renewals += 1;
+        self.error = None;
+        // The permissions may have changed, which can allow more groups.
         if let Some(identity) = self.identity.as_mut() {
             identity.scopes = token.scopes.clone();
         }
-        out.push(Command::Timer {
-            id: "refresh".into(),
-            after_ms: u32::try_from(token.expires_ms.saturating_sub(REFRESH_LEAD_MS))
-                .unwrap_or(u32::MAX),
-        });
-        for (action, request) in std::mem::take(&mut self.waiting) {
-            self.send_action(out, action, request, true);
-        }
-        if self.login == Login::Checking {
-            self.validate(out);
-        }
+        self.want();
     }
 
-    fn store_token(&self, out: &mut Vec<Command>, token: &Token) {
-        out.push(Command::StoreSecret {
-            slot: SECRET_AUTH.into(),
-            value: format!("Bearer {}", token.access),
-        });
-        if let Some(refresh) = &token.refresh {
-            out.push(Command::StoreSecret {
-                slot: SECRET_REFRESH.into(),
-                value: refresh.clone(),
-            });
-        }
-    }
-
-    /// What an action's answer means: done, a renewal, or the scope it lacks.
-    fn sent(
-        &mut self,
-        out: &mut Vec<Command>,
-        status: u16,
-        parsed: &Json,
-        action: Action,
-        request: Request,
-        retried: bool,
-    ) {
-        if action == Action::Chat && (status != 401 || retried) {
-            let id = match status {
-                200 => protocol::parse_sent_chat(parsed),
-                _ => None,
-            };
-            self.chat_answered(&request, id);
-        }
-        let (what, scope) = action.names();
-        match status {
-            200 | 202 | 204 => self.error = None,
-            401 if retried => {
-                self.error = Some(format!("{what} was refused after the token was renewed"));
-            }
-            401 => {
-                self.waiting.push((action, request));
-                self.refresh(out);
-            }
-            403 => self.error = Some(format!("{what} needs the token's {scope} scope")),
-            _ => {
-                self.error = Some(
-                    protocol::parse_error(parsed)
-                        .unwrap_or_else(|| format!("{what} refused: {status}")),
-                );
-            }
-        }
-    }
-
-    /// A token that can't be renewed: the page asks for a new one, or for
-    /// the keyring. What it holds stays, since only Forget removes it.
-    fn signed_out(&mut self, out: &mut Vec<Command>, login: Login, why: String) {
-        self.drop_link(out);
-        cancel(out, &["refresh"]);
-        self.waiting.clear();
-        self.refreshing = false;
-        self.login = login;
-        self.error = Some(why);
-    }
-
-    fn refresh(&mut self, out: &mut Vec<Command>) {
-        if self.refreshing {
-            return;
-        }
-        self.refreshing = true;
-        out.push(Command::LoadSecret {
-            slot: SECRET_REFRESH.into(),
-        });
-    }
-
-    fn ui(&mut self, event: UiEvent, out: &mut Vec<Command>) {
-        let UiEvent::Pressed { id } = event else {
-            return;
-        };
-        match id.as_str() {
-            "connect" => self.start_device(out),
-            "cancel" => self.cancel_device(out),
-            "forget" => self.logout(out),
-            // Everything is asked again: what was refused, the token, the
-            // socket. A renewal under way is kept: Twitch may have spent the
-            // refresh token already, and its answer is the only new one.
-            "reconnect" => {
-                self.drop_link(out);
-                self.pending
-                    .retain(|_, p| matches!(p, Pending::Action { .. } | Pending::Refresh));
-                cancel(out, &["after-token"]);
-                self.login = Login::Checking;
-                self.error = None;
-                out.push(Command::LoadSecret {
-                    slot: SECRET_AUTH.into(),
-                });
-            }
-            _ => {}
-        }
-    }
-
-    /// Forgets the account: every token, every timer, every answer still out.
-    fn logout(&mut self, out: &mut Vec<Command>) {
-        out.extend([
-            Command::UnstoreSecret {
-                slot: SECRET_AUTH.into(),
-            },
-            Command::UnstoreSecret {
-                slot: SECRET_REFRESH.into(),
-            },
-            Command::Unstore {
-                key: K_IDENTITY.into(),
-            },
-        ]);
-        self.cancel_device(out);
-        self.drop_link(out);
-        cancel(out, &["refresh", "after-token"]);
-        self.pending.clear();
-        self.waiting.clear();
-        self.refreshing = false;
+    /// Stores the token of a new sign-in, which can be for another account.
+    fn signed_in(&mut self, cx: &Cx<Self>, token: &Token) {
+        store_token(cx, token);
         self.identity = None;
-        self.login = Login::Out;
+        self.error = None;
+        self.leave(cx, Login::Checking);
+        self.checking = Some(cx.spawn(|cx| async move {
+            cx.sleep(Duration::from_millis(500)).await;
+            identify(cx).await;
+        }));
+    }
+
+    /// The token can't be used or renewed. It stays in the keyring until
+    /// Forget.
+    fn signed_out(&mut self, cx: &Cx<Self>, login: Login, why: String) {
+        self.leave(cx, login);
+        self.failed(cx, why);
+    }
+
+    /// Stops everything that used the token.
+    fn leave(&mut self, cx: &Cx<Self>, login: Login) {
+        self.login = login;
+        self.checking = None;
+        self.renewal = None;
+        self.renewing = false;
+        self.actions.clear();
+        self.own_chat.clear();
+        self.relisten(cx);
+    }
+
+    fn cancel_sign_in(&mut self) {
+        self.signing = None;
+        self.approve_at = None;
+    }
+
+    /// Starts over: the token check, the connection and the subscriptions. A
+    /// renewal continues, since Twitch may have used up the old token already.
+    fn reconnect(&mut self, cx: &Cx<Self>) {
+        self.login = Login::Checking;
+        self.error = None;
+        self.relisten(cx);
+        self.checking = Some(cx.spawn(check));
+    }
+
+    /// Signs out and deletes the account.
+    fn forget(&mut self, cx: &Cx<Self>) {
+        for slot in [SECRET_AUTH, SECRET_REFRESH] {
+            cx.unstore_secret(slot);
+        }
+        cx.unstore(K_IDENTITY);
+        cx.log("Signed out");
+        self.cancel_sign_in();
+        self.identity = None;
+        self.leave(cx, Login::Out);
         self.stream_live = false;
         self.last = None;
         self.error = None;
     }
 
-    fn call(&mut self, id: u64, method: &str, args: &[Value]) -> Vec<Command> {
-        let mut out = Vec::new();
-        let text = |i: usize| match args.get(i) {
-            Some(Value::Text(t)) => Some(t.clone()),
-            _ => None,
-        };
-        match method {
-            "clip" => {
-                let Some(identity) = self.account() else {
-                    self.refuse(&mut out, id, "Not signed in.");
-                    return out;
-                };
-                let title = text(0).unwrap_or_default();
-                if title.len() > protocol::TITLE_MAX {
-                    self.refuse(&mut out, id, "A clip title is at most 140 bytes.");
-                    return out;
-                }
-                self.act(
-                    &mut out,
-                    Action::Clip,
-                    "POST",
-                    &protocol::clip_url(&identity.id, &title),
-                    None,
-                );
-                out.push(Command::Reply {
-                    id,
-                    value: Value::Bool(true),
-                });
+    fn pressed(&mut self, cx: &Cx<Self>, button: &str) {
+        match button {
+            "connect" if self.signing.is_none() => {
+                self.error = None;
+                self.signing = Some(cx.spawn(sign_in));
             }
-            "marker" => {
-                let Some(identity) = self.account() else {
-                    self.refuse(&mut out, id, "Not signed in.");
-                    return out;
-                };
-                let description = text(0).unwrap_or_default();
-                if description.len() > protocol::TITLE_MAX {
-                    self.refuse(&mut out, id, "A marker's description is at most 140 bytes.");
-                    return out;
-                }
-                self.act(
-                    &mut out,
-                    Action::Marker,
-                    "POST",
-                    protocol::MARKER_URL,
-                    Some((
-                        "application/json",
-                        protocol::marker_body(&identity.id, &description),
-                    )),
-                );
-                out.push(Command::Reply {
-                    id,
-                    value: Value::Bool(true),
-                });
-            }
-            "chat" => {
-                let Some(message) = text(0) else {
-                    self.refuse(&mut out, id, "A chat message needs text.");
-                    return out;
-                };
-                let Some(identity) = self.account() else {
-                    self.refuse(&mut out, id, "Not signed in.");
-                    return out;
-                };
-                if message.is_empty() || message.len() > protocol::CHAT_MAX {
-                    self.refuse(&mut out, id, "A chat message is 1 to 500 bytes.");
-                    return out;
-                }
-                self.act(
-                    &mut out,
-                    Action::Chat,
-                    "POST",
-                    protocol::CHAT_URL,
-                    Some((
-                        "application/json",
-                        protocol::chat_body(&identity.id, &identity.id, &message),
-                    )),
-                );
-                if self.own_chat.len() >= OWN_CHAT_MAX {
-                    self.own_chat.pop_front();
-                }
-                self.own_chat.push_back(OwnChat {
-                    text: message,
-                    id: None,
-                });
-                out.push(Command::Reply {
-                    id,
-                    value: Value::Bool(true),
-                });
-            }
-            "announce" => {
-                let Some(message) =
-                    text(0).filter(|m| !m.is_empty() && m.len() <= protocol::CHAT_MAX)
-                else {
-                    self.refuse(&mut out, id, "An announcement is 1 to 500 bytes.");
-                    return out;
-                };
-                let Some(identity) = self.account() else {
-                    self.refuse(&mut out, id, "Not signed in.");
-                    return out;
-                };
-                self.act(
-                    &mut out,
-                    Action::Announce,
-                    "POST",
-                    protocol::ANNOUNCE_URL,
-                    Some((
-                        "application/json",
-                        protocol::announce_body(&identity.id, &identity.id, &message),
-                    )),
-                );
-                out.push(Command::Reply {
-                    id,
-                    value: Value::Bool(true),
-                });
-            }
-            "title" => {
-                let Some(title) =
-                    text(0).filter(|t| !t.is_empty() && t.len() <= protocol::TITLE_MAX)
-                else {
-                    self.refuse(&mut out, id, "A title is 1 to 140 bytes.");
-                    return out;
-                };
-                let Some(identity) = self.account() else {
-                    self.refuse(&mut out, id, "Not signed in.");
-                    return out;
-                };
-                self.act(
-                    &mut out,
-                    Action::Title,
-                    "PATCH",
-                    &protocol::channel_url(&identity.id),
-                    Some((
-                        "application/json",
-                        protocol::channel_body(Some(&title), None),
-                    )),
-                );
-                out.push(Command::Reply {
-                    id,
-                    value: Value::Bool(true),
-                });
-            }
-            "commercial" => {
-                // Twitch runs a commercial for one of these lengths only.
-                let seconds = match args.first() {
-                    Some(Value::Number(n)) => *n,
-                    _ => 60.0,
-                };
-                if !(30.0..=180.0).contains(&seconds) || (seconds % 30.0) != 0.0 {
-                    self.refuse(
-                        &mut out,
-                        id,
-                        "A commercial runs 30 to 180 seconds, in 30s steps.",
-                    );
-                    return out;
-                }
-                let Some(identity) = self.account() else {
-                    self.refuse(&mut out, id, "Not signed in.");
-                    return out;
-                };
-                self.act(
-                    &mut out,
-                    Action::Commercial,
-                    "POST",
-                    protocol::COMMERCIAL_URL,
-                    Some((
-                        "application/json",
-                        protocol::commercial_body(&identity.id, seconds as u64),
-                    )),
-                );
-                out.push(Command::Reply {
-                    id,
-                    value: Value::Bool(true),
-                });
-            }
-            "poll" => {
-                let Some(title) =
-                    text(0).filter(|t| !t.is_empty() && t.len() <= protocol::TITLE_MAX)
-                else {
-                    self.refuse(&mut out, id, "A poll needs a title of at most 140 bytes.");
-                    return out;
-                };
-                // Two to five choices; the form's later ones may be left out.
-                let choices: Vec<String> = (1..=5)
-                    .filter_map(text)
-                    .filter(|c| !c.is_empty() && c.len() <= protocol::TITLE_MAX)
-                    .collect();
-                if choices.len() < 2 {
-                    self.refuse(&mut out, id, "A poll needs two choices.");
-                    return out;
-                }
-                let seconds = match args.get(6) {
-                    Some(Value::Number(n))
-                        if n.is_finite()
-                            && *n >= POLL_MIN_SECONDS as f64
-                            && *n <= POLL_MAX_SECONDS as f64 =>
-                    {
-                        *n as u64
-                    }
-                    Some(Value::Number(_)) => {
-                        self.refuse(&mut out, id, "A poll runs 15 to 1800 seconds.");
-                        return out;
-                    }
-                    _ => POLL_SECONDS,
-                };
-                let Some(identity) = self.account() else {
-                    self.refuse(&mut out, id, "Not signed in.");
-                    return out;
-                };
-                self.act(
-                    &mut out,
-                    Action::Poll,
-                    "POST",
-                    protocol::POLLS_URL,
-                    Some((
-                        "application/json",
-                        protocol::poll_body(&identity.id, &title, &choices, seconds),
-                    )),
-                );
-                out.push(Command::Reply {
-                    id,
-                    value: Value::Bool(true),
-                });
-            }
-            _ => self.refuse(&mut out, id, "No such method."),
+            "cancel" => self.cancel_sign_in(),
+            "forget" => self.forget(cx),
+            "reconnect" => self.reconnect(cx),
+            _ => {}
         }
-        out
     }
 
-    /// One EventSub frame from socket `socket`. Only the socket expected to
-    /// say so can welcome or end a session; a replacement's notifications
-    /// count from its first frame, and one seen on both counts once.
-    fn frame(&mut self, socket: u64, frame: Frame, out: &mut Vec<Command>) {
-        let current = self.ws.as_ref().is_some_and(|w| w.id == socket);
-        let replacing = self.next_ws == Some(socket);
-        match frame {
-            Frame::Welcome {
-                session,
-                keepalive_ms,
+    /// Runs a method. Returns an error if it can't be sent.
+    fn call(&mut self, cx: &Cx<Self>, method: &str, args: &[Value]) -> Result<(), String> {
+        let text = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or_default();
+        let number = |i: usize| args.get(i).and_then(Value::as_f64);
+        let user = self.account().map(|i| i.id.clone());
+        let user = || user.as_deref().ok_or("Not signed in.");
+        let (action, request) = match method {
+            "clip" => {
+                let title = up_to(TITLE_MAX, "A clip title", text(0))?;
+                let url = protocol::clip_url(user()?, title);
+                (Action::Clip, self.helix("POST", &url, None))
+            }
+            "marker" => {
+                let description = up_to(TITLE_MAX, "A marker's description", text(0))?;
+                let body = protocol::marker_body(user()?, description);
+                let request = self.helix("POST", protocol::MARKER_URL, Some(body));
+                (Action::Marker, request)
+            }
+            "chat" => {
+                let message = filled(CHAT_MAX, "A chat message", text(0))?;
+                let body = protocol::chat_body(user()?, user()?, message);
+                let request = self.helix("POST", protocol::CHAT_URL, Some(body));
+                (Action::Chat, request)
+            }
+            "announce" => {
+                let message = filled(CHAT_MAX, "An announcement", text(0))?;
+                let body = protocol::announce_body(user()?, user()?, message);
+                let request = self.helix("POST", protocol::ANNOUNCE_URL, Some(body));
+                (Action::Announce, request)
+            }
+            "title" => {
+                let title = filled(TITLE_MAX, "A title", text(0))?;
+                let body = protocol::title_body(title);
+                let request = self.helix("PATCH", &protocol::channel_url(user()?), Some(body));
+                (Action::Title, request)
+            }
+            "commercial" => {
+                // The lengths Twitch allows.
+                let seconds = number(0).unwrap_or(60.0);
+                if !(30.0..=180.0).contains(&seconds) || (seconds % 30.0) != 0.0 {
+                    return Err("A commercial runs 30 to 180 seconds, in 30s steps.".into());
+                }
+                let body = protocol::commercial_body(user()?, seconds as u64);
+                let request = self.helix("POST", protocol::COMMERCIAL_URL, Some(body));
+                (Action::Commercial, request)
+            }
+            "poll" => {
+                let title = filled(POLL_TITLE_MAX, "A poll's title", text(0))?;
+                let choices = (1..=5).map(text).filter(|choice| !choice.is_empty());
+                let choices = choices
+                    .map(|choice| up_to(CHOICE_MAX, "A poll's choice", choice))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if choices.len() < 2 {
+                    return Err("A poll needs two choices.".into());
+                }
+                let seconds = number(6).unwrap_or(POLL_SECONDS);
+                if !(15.0..=1800.0).contains(&seconds) {
+                    return Err("A poll runs 15 to 1800 seconds.".into());
+                }
+                let body = protocol::poll_body(user()?, title, &choices, seconds as u64);
+                let request = self.helix("POST", protocol::POLLS_URL, Some(body));
+                (Action::Poll, request)
+            }
+            _ => return Err("No such method.".into()),
+        };
+        let said = (action == Action::Chat).then(|| protocol::typed(text(0)).to_owned());
+        if let Some(text) = said.clone() {
+            if self.own_chat.len() >= OWN_CHAT_MAX {
+                self.own_chat.pop_front();
+            }
+            self.own_chat.push_back(OwnChat { text, id: None });
+        }
+        self.actions.retain(|action| !action.is_finished());
+        let sending = cx.spawn(move |cx| act(cx, action, request, said));
+        self.actions.push(sending);
+        Ok(())
+    }
+
+    /// Handles an event: sets the fields and fires its signal.
+    fn notified(&mut self, cx: &Cx<Self>, id: String, kind: &str, event: &Json) {
+        if !id.is_empty() {
+            if self.seen.contains(&id) {
+                return;
+            }
+            if self.seen.len() >= SEEN_MAX {
+                self.seen.pop_front();
+            }
+            self.seen.push_back(id);
+        }
+        let Some(fact) = protocol::decode(kind, event) else {
+            return;
+        };
+        if self.own_echo(&fact) {
+            return;
+        }
+        match fact.kind.as_str() {
+            "stream.online" => self.stream_live = true,
+            "stream.offline" => self.stream_live = false,
+            _ => {}
+        }
+        if let Some((name, value)) = signal_of(&fact) {
+            cx.signal(name, value);
+        }
+        self.last = Some(fact);
+    }
+}
+
+/// `text` if it has at most `max` characters, or an error about `what`.
+fn up_to<'a>(max: usize, what: &str, text: &'a str) -> Result<&'a str, String> {
+    match text.chars().count() <= max {
+        true => Ok(text),
+        false => Err(format!("{what} can have up to {max} characters.")),
+    }
+}
+
+/// The same for a text that can't be empty.
+fn filled<'a>(max: usize, what: &str, text: &'a str) -> Result<&'a str, String> {
+    match text.is_empty() {
+        true => Err(format!("{what} can't be empty.")),
+        false => up_to(max, what, text),
+    }
+}
+
+fn store_token(cx: &Cx<Twitch>, token: &Token) {
+    cx.store_secret(SECRET_AUTH, format!("Bearer {}", token.access));
+    if let Some(refresh) = &token.refresh {
+        cx.store_secret(SECRET_REFRESH, refresh.clone());
+    }
+}
+
+impl App for Twitch {
+    fn manifest() -> Manifest {
+        crate::manifest::build()
+    }
+
+    async fn start(cx: Cx<Self>) {
+        cx.with(|s| {
+            s.login = Login::Checking;
+            s.relisten(&cx);
+            s.checking = Some(cx.spawn(|cx| async move {
+                // The account comes first: renewing the token needs its
+                // client id.
+                let stored = cx.load(K_IDENTITY).await;
+                let identity = stored.and_then(|text| serde_json::from_str(&text).ok());
+                cx.with(|s| s.identity = identity);
+                check(cx).await;
+            }));
+        });
+    }
+
+    fn event(&mut self, cx: &Cx<Self>, event: Event) {
+        match event {
+            Event::Watched { fields, signals } => {
+                self.watched = Watched { fields, signals };
+                self.want();
+            }
+            Event::Ui {
+                event: UiEvent::Pressed { id },
+                ..
+            } => self.pressed(cx, &id),
+            Event::Call {
+                id, method, args, ..
             } => {
-                if replacing {
-                    // A requested reconnect: Twitch carried the subscriptions
-                    // over, and the old socket has served its purpose.
-                    if let Some(old) = self.ws.take() {
-                        out.push(Command::Close { id: old.id });
-                    }
-                    self.next_ws = None;
-                } else if !current {
-                    return;
+                let sent = self.call(cx, &method, &args);
+                cx.reply(id, sent.is_ok());
+                if let Err(why) = sent {
+                    self.failed(cx, why);
                 }
-                self.ws = Some(Socket {
-                    id: socket,
-                    session: Some(session),
-                });
-                self.keepalive_ms = keepalive_ms;
-                self.arm_watchdog(out);
-            }
-            Frame::Keepalive if current => self.arm_watchdog(out),
-            Frame::Notification { id, kind, event } if current || replacing => {
-                if current {
-                    self.arm_watchdog(out);
-                }
-                if !id.is_empty() {
-                    if self.seen.contains(&id) {
-                        return;
-                    }
-                    if self.seen.len() >= SEEN_MAX {
-                        self.seen.pop_front();
-                    }
-                    self.seen.push_back(id);
-                }
-                if let Some(fact) = protocol::decode(&kind, &event) {
-                    if self.own_echo(&fact) {
-                        return;
-                    }
-                    match fact.kind.as_str() {
-                        "stream.online" => self.stream_live = true,
-                        "stream.offline" => self.stream_live = false,
-                        _ => {}
-                    }
-                    if let Some((name, value)) = signal_of(&fact) {
-                        out.push(Command::Signal {
-                            name: name.into(),
-                            value,
-                        });
-                    }
-                    self.last = Some(fact);
-                }
-            }
-            Frame::Reconnect { url } if current && self.next_ws.is_none() => {
-                self.next_id += 1;
-                let id = self.next_id;
-                self.next_ws = Some(id);
-                out.push(Command::Open {
-                    id,
-                    to: Endpoint::Ws { url },
-                });
-            }
-            Frame::Revocation { kind, status } if current => {
-                self.subs.insert(kind, Sub::Refused(status));
             }
             _ => {}
         }
     }
 
-    /// Twitch sends a keepalive when nothing else is due, so two of them
-    /// missing means the socket only looks open.
-    fn arm_watchdog(&self, out: &mut Vec<Command>) {
-        out.push(Command::Timer {
-            id: "watchdog".into(),
-            after_ms: u32::try_from(self.keepalive_ms.max(10_000) * 2).unwrap_or(u32::MAX),
-        });
-    }
-}
-
-/// Cancels the timers named.
-fn cancel(out: &mut Vec<Command>, timers: &[&str]) {
-    for id in timers {
-        out.push(Command::CancelTimer {
-            id: (*id).to_owned(),
-        });
-    }
-}
-
-impl Extension for Twitch {
-    fn manifest(&self) -> Manifest {
-        crate::manifest::build()
-    }
-
-    fn handle(&mut self, event: Event) -> Vec<Command> {
-        let mut out = Vec::new();
-        self.step(event, &mut out);
-        self.reconcile(&mut out);
+    fn publish(&self, cx: &Cx<Self>) {
         let events = self.events();
-        if events == Events::Connected {
-            self.backoff_ms = 0;
-            self.sub_backoff_ms = 0;
+        let none = protocol::Fact::default();
+        let fact = self.last.as_ref().unwrap_or(&none);
+        let user = self.identity.as_ref().map(|i| i.login.as_str());
+        let connected = self.login == Login::In && events == Events::Connected;
+        cx.field("connected", connected);
+        cx.field("live", self.stream_live);
+        for (name, text) in [
+            ("user", user.unwrap_or_default()),
+            ("event", &fact.kind),
+            ("user_name", &fact.user),
+            ("message", &fact.message),
+            ("reward", &fact.reward),
+            ("input", &fact.input),
+            ("poll_title", &fact.title),
+            ("poll_status", &fact.status),
+            ("poll_winner", &fact.winner),
+            ("error", self.error.as_deref().unwrap_or_default()),
+        ] {
+            cx.field(name, text);
         }
-        self.publish(events, &mut out);
-        out
+        for (name, number) in [
+            ("poll_votes", fact.votes),
+            ("bits", fact.bits),
+            ("tier", fact.tier),
+            ("months", fact.months),
+            ("viewers", fact.viewers),
+            ("hype_level", fact.level),
+            ("hype_progress", fact.progress),
+            ("hype_goal", fact.goal),
+        ] {
+            cx.field(name, number);
+        }
+        let snapshot = self.snapshot(events);
+        cx.page(PAGE, page::view(&snapshot));
+        cx.status(Some(page::bar(&snapshot)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vrc_we_sdk::{Does, Tone};
+    use vrc_we_sdk::{Command, Does, Extension, Tone};
+
+    type Module = Tasks<Twitch>;
 
     fn answer(status: u16, body: &str) -> Result<vrc_we_sdk::HttpResponse, String> {
         Ok(vrc_we_sdk::HttpResponse {
             status,
             headers: Vec::new(),
             body: Data::Text(body.into()),
+            certificate: None,
         })
     }
 
@@ -1767,12 +1290,18 @@ mod tests {
         }
     }
 
-    fn welcome(socket: u64, session: &str) -> Event {
-        frame(
+    /// `socket` opens and Twitch welcomes it.
+    fn welcome(t: &mut Module, socket: u64, session: &str) -> Vec<Command> {
+        t.handle(Event::Opened {
+            id: socket,
+            answer: None,
+            certificate: None,
+        });
+        t.handle(frame(
             socket,
             "session_welcome",
             &format!(r#"{{"session":{{"id":"{session}","keepalive_timeout_seconds":30}}}}"#),
-        )
+        ))
     }
 
     /// The requests to `url` in `out`, by id.
@@ -1813,7 +1342,7 @@ mod tests {
         })
     }
 
-    fn call(t: &mut Twitch, id: u64, method: &str, args: Vec<Value>) -> Vec<Command> {
+    fn call(t: &mut Module, id: u64, method: &str, args: Vec<Value>) -> Vec<Command> {
         t.handle(Event::Call {
             id,
             method: method.into(),
@@ -1865,25 +1394,69 @@ mod tests {
     }
 
     /// A module started and signed in the way a launch does.
-    fn signed_in(scopes: &[&str]) -> Twitch {
-        let mut t = Twitch::default();
+    fn signed_in(scopes: &[&str]) -> Module {
+        signs_in(scopes).0
+    }
+
+    /// A module that started with a token in the keyring, and the request that
+    /// checks it.
+    fn launched(identity: Option<&str>) -> (Module, u64) {
+        let mut t = Module::default();
         t.handle(Event::Start);
         t.handle(Event::Loaded {
             key: K_IDENTITY.into(),
-            value: None,
+            value: identity.map(str::to_owned),
         });
         let out = t.handle(Event::SecretLoaded {
             slot: SECRET_AUTH.into(),
             value: Some("Bearer x".into()),
         });
-        t.handle(Event::Http {
-            id: request_to(&out, protocol::VALIDATE_URL),
-            response: validated(scopes),
-        });
-        t
+        let check = request_to(&out, protocol::VALIDATE_URL);
+        (t, check)
     }
 
-    fn watch(t: &mut Twitch, fields: &[&str], signals: &[&str]) -> Vec<Command> {
+    /// The same after the check, and the timer for the token's renewal.
+    fn signs_in(scopes: &[&str]) -> (Module, String) {
+        let (mut t, check) = launched(None);
+        let out = t.handle(Event::Http {
+            id: check,
+            response: validated(scopes),
+        });
+        let renewal = timer(&out, Duration::from_millis(3_540_000))
+            .expect("an hour less the minute it renews ahead");
+        (t, renewal)
+    }
+
+    /// The id of the timer in `out` that runs for `wait`.
+    fn timer(out: &[Command], wait: Duration) -> Option<String> {
+        out.iter().find_map(|c| match c {
+            Command::Timer { id, after_ms } if u128::from(*after_ms) == wait.as_millis() => {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+    }
+
+    fn fire(t: &mut Module, timer: String) -> Vec<Command> {
+        t.handle(Event::Timer {
+            id: timer,
+            at_ms: 0,
+        })
+    }
+
+    fn events(t: &Module) -> Events {
+        t.cx().with(|s| s.events())
+    }
+
+    fn login(t: &Module) -> Login {
+        t.cx().with(|s| s.login)
+    }
+
+    fn error(t: &Module) -> Option<String> {
+        t.cx().with(|s| s.error.clone())
+    }
+
+    fn watch(t: &mut Module, fields: &[&str], signals: &[&str]) -> Vec<Command> {
         let names = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect();
         t.handle(Event::Watched {
             fields: names(fields),
@@ -1891,18 +1464,20 @@ mod tests {
         })
     }
 
-    /// Signed in with every scope, reading `signals`, its socket welcomed: the
-    /// module, the socket, and what the welcome sent.
-    fn welcomed(signals: &[&str]) -> (Twitch, u64, Vec<Command>) {
+    /// A module that is signed in with every scope, uses `signals` and has a
+    /// welcomed socket. Returns the module, the socket and the commands sent
+    /// after the welcome.
+    fn welcomed(signals: &[&str]) -> (Module, u64, Vec<Command>) {
         let mut t = signed_in(&every_scope());
         let out = watch(&mut t, &[], signals);
         let socket = opened(&out).expect("demand opens a socket");
-        let out = t.handle(welcome(socket, "s1"));
+        let out = welcome(&mut t, socket, "s1");
         (t, socket, out)
     }
 
-    /// Answers every create in `out` and those it leads to with `status`.
-    fn answer_creates(t: &mut Twitch, out: Vec<Command>, status: u16) -> Vec<Command> {
+    /// Answers every subscription request in `out`, and those that follow, with
+    /// `status`.
+    fn answer_creates(t: &mut Module, out: Vec<Command>, status: u16) -> Vec<Command> {
         let mut out = out;
         let mut all = Vec::new();
         loop {
@@ -1922,9 +1497,9 @@ mod tests {
 
     #[test]
     fn its_manifest_is_one_the_client_accepts() {
-        let manifest = Twitch::default().manifest();
+        let manifest = Module::default().manifest();
         assert_eq!(manifest.validate(), Ok(()));
-        // The script editor's hover says what each one is for.
+        // The script editor shows it on hover.
         let ns = manifest.namespace.expect("a namespace");
         let bare: Vec<&str> = ns
             .fields
@@ -1939,9 +1514,9 @@ mod tests {
 
     #[test]
     fn a_mapping_can_only_send_the_things_it_is_for() {
-        // Signing out and reconnecting are maintenance: the page holds them,
-        // and nothing a trigger fires can reach them.
-        let manifest = Twitch::default().manifest();
+        // Signing out and reconnecting are only on the page, so no trigger can
+        // run them.
+        let manifest = Module::default().manifest();
         let actions: Vec<String> = manifest
             .actions
             .iter()
@@ -1971,40 +1546,26 @@ mod tests {
         assert_eq!(methods, sends, "each action calls its method");
     }
 
-    /// Twitch closes a socket with no subscription after ten seconds, so with
-    /// nothing to subscribe none opens, and the page and the bar say signed in
-    /// rather than connected.
+    /// Twitch closes a socket that has no subscriptions after ten seconds, so
+    /// none opens while nothing is used. The page and the status bar then say
+    /// signed in.
     #[test]
     fn with_nothing_to_subscribe_no_socket_opens() {
-        let mut t = Twitch::default();
+        let mut t = Module::default();
         let out = t.handle(Event::Start);
         assert_eq!(opened(&out), None);
         let mut t = signed_in(&[]);
         let out = watch(&mut t, &["user", "error"], &[]);
-        assert_eq!(opened(&out), None, "reading its own state wants no event");
-        assert_eq!(
-            t.handle(Event::Timer {
-                id: "retry".into(),
-                at_ms: 0
-            })
-            .iter()
-            .filter(|c| matches!(c, Command::Open { .. }))
-            .count(),
-            0
-        );
-        assert_eq!(t.events(), Events::Idle);
+        assert_eq!(opened(&out), None, "its own state needs no event");
+        assert_eq!(events(&t), Events::Idle);
         let mut t = signed_in(&[]);
         let out = watch(&mut t, &[], &["redeemed"]);
         assert_eq!(
             opened(&out),
             None,
-            "its scope is missing, so nothing can be"
+            "nothing can be subscribed without the scope"
         );
-        assert_eq!(
-            t.events(),
-            Events::Waiting,
-            "and that is waiting on the person"
-        );
+        assert_eq!(events(&t), Events::Waiting, "it waits for the user");
         assert_eq!(
             line(&out),
             Some((Tone::Waiting, "Waiting".to_owned())),
@@ -2016,27 +1577,27 @@ mod tests {
         );
     }
 
-    /// The full surface goes through the host's bound a window at a time and
-    /// reaches connected only when every create is confirmed.
+    /// At most [`SUB_WINDOW`] requests are open together, and it reads connected
+    /// once Twitch has confirmed them all.
     #[test]
     fn demand_connects_and_subscribes_within_its_window_until_connected() {
         let mut t = signed_in(&every_scope());
         let out = watch(&mut t, &["event"], &[]);
         let socket = opened(&out).expect("a socket");
-        assert_eq!(t.events(), Events::Connecting);
+        assert_eq!(events(&t), Events::Connecting);
         assert_eq!(line(&out), Some((Tone::Waiting, "Connecting".to_owned())));
 
-        let mut out = t.handle(welcome(socket, "s1"));
+        let mut out = welcome(&mut t, socket, "s1");
         assert_eq!(
             requests_to(&out, protocol::SUBSCRIPTIONS_URL).len(),
             SUB_WINDOW,
             "the first go out with the welcome, within Twitch's ten seconds"
         );
-        assert_eq!(t.events(), Events::Waiting);
+        assert_eq!(events(&t), Events::Waiting);
         assert_eq!(
             field(&out, "connected"),
             None,
-            "it reads false until it holds"
+            "it is false until Twitch confirms"
         );
         let mut created = 0;
         loop {
@@ -2045,7 +1606,11 @@ mod tests {
                 break;
             }
             assert!(ids.len() <= SUB_WINDOW, "{}", ids.len());
-            assert_ne!(t.events(), Events::Connected, "not with creates still out");
+            assert_ne!(
+                events(&t),
+                Events::Connected,
+                "some requests are still open"
+            );
             created += ids.len();
             let mut next = Vec::new();
             for id in ids {
@@ -2057,7 +1622,7 @@ mod tests {
             out = next;
         }
         assert_eq!(created, 16);
-        assert_eq!(t.events(), Events::Connected);
+        assert_eq!(events(&t), Events::Connected);
         assert_eq!(field(&out, "connected"), Some(Value::Bool(true)));
         assert_eq!(line(&out), Some((Tone::Good, "Connected".to_owned())));
         assert!(page(&out).is_some_and(|p| p.contains("Listening for")));
@@ -2068,18 +1633,18 @@ mod tests {
         let mut t = signed_in(&[]);
         let out = watch(&mut t, &["connected"], &[]);
         let socket = opened(&out).expect("a socket");
-        let out = t.handle(welcome(socket, "s1"));
+        let out = welcome(&mut t, socket, "s1");
         let out = answer_creates(&mut t, out, 202);
         assert_eq!(field(&out, "connected"), Some(Value::Bool(true)));
     }
 
-    /// A refusal is sticky: the socket Twitch then closes doesn't come back to
-    /// ask again, and the person sees why until they press Reconnect.
+    /// After a refusal it doesn't ask again until the user presses Reconnect.
+    /// Until then the page shows the reason.
     #[test]
     fn a_refused_group_waits_with_its_reason_and_never_loops() {
         let (mut t, socket, out) = welcomed(&["redeemed"]);
         let out = answer_creates(&mut t, out, 403);
-        assert_eq!(t.events(), Events::Waiting);
+        assert_eq!(events(&t), Events::Waiting);
         assert_eq!(line(&out), Some((Tone::Waiting, "Waiting".to_owned())));
         assert!(
             page(&out).is_some_and(|p| p.contains("said no")),
@@ -2089,13 +1654,12 @@ mod tests {
         let out = t.handle(Event::Closed {
             id: socket,
             error: None,
+            close: None,
         });
         assert_eq!(opened(&out), None);
-        let out = t.handle(Event::Timer {
-            id: "retry".into(),
-            at_ms: 0,
-        });
-        assert_eq!(opened(&out), None, "nothing it could ask has changed");
+        let rest = timer(&out, RETRY).expect("a wait");
+        let out = fire(&mut t, rest);
+        assert_eq!(opened(&out), None, "asking again would get the same answer");
 
         let out = t.handle(Event::Ui {
             page: PAGE.into(),
@@ -2106,49 +1670,54 @@ mod tests {
         assert!(out
             .iter()
             .any(|c| matches!(c, Command::LoadSecret { slot } if slot == SECRET_AUTH)));
-        assert_eq!(t.subs.len(), 0, "Reconnect asks again");
+        assert_eq!(t.cx().with(|s| s.subs.len()), 0, "Reconnect asks again");
     }
 
-    /// Twitch carries the subscriptions over a requested reconnect, so nothing
-    /// is created again and the old socket's close changes nothing.
+    /// Twitch moves the subscriptions to the new socket, so none is requested
+    /// again, and nothing changes when the old socket closes.
     #[test]
     fn a_requested_reconnect_stays_connected() {
         let (mut t, old, out) = welcomed(&["cheered"]);
         answer_creates(&mut t, out, 202);
-        assert_eq!(t.events(), Events::Connected);
+        assert_eq!(events(&t), Events::Connected);
         let out = t.handle(frame(
             old,
             "session_reconnect",
             r#"{"session":{"reconnect_url":"wss://edge.example/ws"}}"#,
         ));
         let new = opened(&out).expect("the replacement");
-        assert_eq!(t.events(), Events::Connected, "the old one still holds it");
+        assert_eq!(
+            events(&t),
+            Events::Connected,
+            "the old socket is still in use"
+        );
 
-        let out = t.handle(welcome(new, "s2"));
+        let out = welcome(&mut t, new, "s2");
         assert!(
             out.iter()
                 .any(|c| matches!(c, Command::Close { id } if *id == old)),
-            "the old socket goes at the new welcome: {out:?}"
+            "the old socket closes once the new one is welcomed: {out:?}"
         );
         assert!(requests_to(&out, protocol::SUBSCRIPTIONS_URL).is_empty());
-        assert_eq!(t.events(), Events::Connected);
+        assert_eq!(events(&t), Events::Connected);
 
         let out = t.handle(Event::Closed {
             id: old,
             error: None,
+            close: None,
         });
         assert_eq!(opened(&out), None);
-        assert_eq!(t.events(), Events::Connected);
+        assert_eq!(events(&t), Events::Connected);
 
-        let stale = t.handle(welcome(old, "s3"));
+        let stale = welcome(&mut t, old, "s3");
         assert_eq!(
-            t.ws.as_ref().and_then(|w| w.session.as_deref()),
+            t.cx().with(|s| s.session.clone()).as_deref(),
             Some("s2"),
             "a socket that isn't expected can't start a session: {stale:?}"
         );
     }
 
-    /// The old socket closing first doesn't lose what the replacement brings.
+    /// The subscriptions stay even if the old socket closes first.
     #[test]
     fn the_old_socket_closing_before_the_new_welcome_keeps_the_subscriptions() {
         let (mut t, old, out) = welcomed(&["cheered"]);
@@ -2162,61 +1731,88 @@ mod tests {
         let out = t.handle(Event::Closed {
             id: old,
             error: None,
+            close: None,
         });
         assert_eq!(opened(&out), None, "the replacement is already on its way");
-        let out = t.handle(welcome(new, "s2"));
+        let out = welcome(&mut t, new, "s2");
         assert!(requests_to(&out, protocol::SUBSCRIPTIONS_URL).is_empty());
-        assert_eq!(t.events(), Events::Connected);
+        assert_eq!(events(&t), Events::Connected);
     }
 
-    /// A socket lost for any other reason takes its subscriptions with it, and
-    /// another opens after a wait that grows until one holds.
+    /// If the new socket fails, the old one still has its subscriptions and
+    /// stays in use.
+    #[test]
+    fn a_replacement_that_never_opens_leaves_the_old_socket_in_use() {
+        let (mut t, old, out) = welcomed(&["cheered"]);
+        answer_creates(&mut t, out, 202);
+        let moved = || {
+            frame(
+                old,
+                "session_reconnect",
+                r#"{"session":{"reconnect_url":"wss://edge.example/ws"}}"#,
+            )
+        };
+        let new = opened(&t.handle(moved())).expect("the replacement");
+        let out = t.handle(Event::Closed {
+            id: new,
+            error: Some("refused".into()),
+            close: None,
+        });
+        assert_eq!(opened(&out), None);
+        assert_eq!(events(&t), Events::Connected);
+        assert!(
+            opened(&t.handle(moved())).is_some(),
+            "Twitch can ask it to move again"
+        );
+    }
+
+    /// The subscriptions end with a lost socket. Another one opens after a wait,
+    /// which grows until a connection works.
     #[test]
     fn a_lost_socket_comes_back_after_a_growing_wait_and_subscribes_again() {
         let (mut t, socket, out) = welcomed(&["cheered"]);
         answer_creates(&mut t, out, 202);
-        let wait = |out: &[Command]| {
-            out.iter().find_map(|c| match c {
-                Command::Timer { id, after_ms } if id == "retry" => Some(*after_ms),
-                _ => None,
-            })
-        };
         let out = t.handle(Event::Closed {
             id: socket,
             error: None,
+            close: None,
         });
-        assert_eq!(wait(&out), Some(RETRY_MS));
+        let rest = timer(&out, RETRY).expect("the shortest wait");
         assert_eq!(opened(&out), None);
         assert_eq!(field(&out, "connected"), Some(Value::Bool(false)));
         assert_eq!(line(&out), Some((Tone::Waiting, "Connecting".to_owned())));
 
-        let out = t.handle(Event::Timer {
-            id: "retry".into(),
-            at_ms: 0,
-        });
+        let out = fire(&mut t, rest);
         let again = opened(&out).expect("it opens again");
         let out = t.handle(Event::Closed {
             id: again,
             error: Some("refused".into()),
+            close: None,
         });
-        assert_eq!(wait(&out), Some(RETRY_MS * 2));
+        let rest = timer(&out, RETRY * 2).expect("a longer one");
 
-        let out = t.handle(Event::Timer {
-            id: "retry".into(),
-            at_ms: 0,
-        });
+        let out = fire(&mut t, rest);
         let third = opened(&out).expect("it opens again");
-        let out = t.handle(welcome(third, "s2"));
+        let out = welcome(&mut t, third, "s2");
         assert_eq!(
             requests_to(&out, protocol::SUBSCRIPTIONS_URL).len(),
             1,
-            "the session's subscriptions went with it"
+            "the subscriptions ended with the session"
         );
         answer_creates(&mut t, out, 202);
-        assert_eq!(t.backoff_ms, 0, "connected resets the wait");
+        let out = t.handle(Event::Closed {
+            id: third,
+            error: None,
+            close: None,
+        });
+        assert!(
+            timer(&out, RETRY).is_some(),
+            "connected resets the wait: {out:?}"
+        );
     }
 
-    /// A notification counts as life, and one delivered twice counts once.
+    /// A notification shows that the connection works. One that arrives twice is
+    /// handled once.
     #[test]
     fn a_notification_resets_the_watchdog_and_a_repeat_counts_once() {
         let (mut t, socket, _) = welcomed(&["cheered"]);
@@ -2228,9 +1824,7 @@ mod tests {
             ),
         };
         let out = t.handle(cheer.clone());
-        assert!(out
-            .iter()
-            .any(|c| matches!(c, Command::Timer { id, after_ms } if id == "watchdog" && *after_ms == 60_000)));
+        assert!(timer(&out, Duration::from_millis(60_000)).is_some());
         assert!(out.iter().any(|c| matches!(c, Command::Signal { .. })));
         let out = t.handle(cheer);
         assert!(!out.iter().any(|c| matches!(c, Command::Signal { .. })));
@@ -2254,7 +1848,7 @@ mod tests {
     fn a_renewal_while_connected_opens_nothing_and_a_create_waits_for_one() {
         let (mut t, _, out) = welcomed(&["cheered", "raided"]);
         let creates = requests_to(&out, protocol::SUBSCRIPTIONS_URL);
-        // The token ran out under a create: it waits for the new one.
+        // The token expired during a request, which waits for the new one.
         let out = t.handle(Event::Http {
             id: creates[0],
             response: answer(401, "{}"),
@@ -2264,7 +1858,7 @@ mod tests {
             .any(|c| matches!(c, Command::LoadSecret { slot } if slot == SECRET_REFRESH)));
         assert!(
             requests_to(&out, protocol::SUBSCRIPTIONS_URL).is_empty(),
-            "it would only meet the same refusal"
+            "the old token would be refused again"
         );
         let out = t.handle(Event::SecretLoaded {
             slot: SECRET_REFRESH.into(),
@@ -2281,7 +1875,7 @@ mod tests {
                 ),
             ),
         });
-        assert_eq!(opened(&out), None, "the socket holds through a renewal");
+        assert_eq!(opened(&out), None, "the socket stays open during a renewal");
         assert!(out
             .iter()
             .any(|c| matches!(c, Command::StoreSecret { slot, value }
@@ -2297,11 +1891,11 @@ mod tests {
             response: answer(202, "{}"),
         }));
         answer_creates(&mut t, rest, 202);
-        assert_eq!(t.events(), Events::Connected);
+        assert_eq!(events(&t), Events::Connected);
     }
 
-    /// Forgetting ends everything: no answer still out and no timer brings the
-    /// account or a socket back.
+    /// After Forget, no late answer or timer brings the account or a socket
+    /// back.
     #[test]
     fn forgetting_drops_every_late_answer_and_nothing_reconnects() {
         let (mut t, socket, out) = welcomed(&["cheered"]);
@@ -2335,17 +1929,10 @@ mod tests {
                 id: chat,
                 response: answer(401, "{}"),
             },
-            Event::Timer {
-                id: "watchdog".into(),
-                at_ms: 0,
-            },
-            Event::Timer {
-                id: "retry".into(),
-                at_ms: 0,
-            },
             Event::Closed {
                 id: socket,
                 error: None,
+                close: None,
             },
             Event::SecretLoaded {
                 slot: SECRET_AUTH.into(),
@@ -2357,14 +1944,14 @@ mod tests {
             assert!(requests_to(&out, "https://").is_empty(), "{out:?}");
             assert!(out.iter().all(|c| !matches!(c, Command::LoadSecret { .. })));
         }
-        assert_eq!(t.login, Login::Out);
+        assert_eq!(login(&t), Login::Out);
     }
 
-    /// An unreadable keyring reads the same as no token, so it must never lose
-    /// what a later launch or Reconnect could still use.
+    /// A locked keyring looks the same as one without a token, so nothing is
+    /// deleted that a later launch or Reconnect could use.
     #[test]
     fn a_token_that_cant_be_read_forgets_nothing() {
-        let mut t = Twitch::default();
+        let mut t = Module::default();
         t.handle(Event::Start);
         let identity =
             r#"{"id":"1337","login":"streamer","client_id":"cid","scopes":[],"expires_ms":1000}"#;
@@ -2376,28 +1963,29 @@ mod tests {
             slot: SECRET_AUTH.into(),
             value: None,
         });
-        assert_eq!(t.login, Login::Out);
+        assert_eq!(login(&t), Login::Out);
         assert!(out
             .iter()
             .all(|c| !matches!(c, Command::UnstoreSecret { .. } | Command::Unstore { .. })));
         assert_eq!(
-            t.identity.as_ref().map(|i| i.login.as_str()),
-            Some("streamer")
+            t.cx()
+                .with(|s| s.identity.as_ref().map(|i| i.login.clone())),
+            Some("streamer".to_owned())
         );
         assert_eq!(line(&out), Some((Tone::Idle, "Not signed in".to_owned())));
         let page = page(&out).expect("a page");
         assert!(
             page.contains("reconnect"),
-            "the keyring may answer now: {page}"
+            "the keyring can be unlocked by now: {page}"
         );
         assert!(page.contains("forget"));
     }
 
-    /// Each refused action goes again itself, once, on one renewal.
+    /// Each refused action is sent once more after a single renewal.
     #[test]
     fn overlapping_refused_actions_each_repeat_their_own_request_once() {
         let mut t = signed_in(&[SCOPE_CHAT]);
-        let call = |t: &mut Twitch, id, text: &str| {
+        let call = |t: &mut Module, id, text: &str| {
             let out = t.handle(Event::Call {
                 id,
                 method: "chat".into(),
@@ -2452,16 +2040,13 @@ mod tests {
         let out = t.handle(refused(again[0]));
         assert!(
             !out.iter().any(|c| matches!(c, Command::LoadSecret { .. })),
-            "a second refusal is reported, not renewed"
+            "a second refusal is reported"
         );
-        assert!(t
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("after the token was renewed")));
+        assert!(error(&t).is_some_and(|e| e.contains("after the token was renewed")));
     }
 
-    /// `live` is the stream's own state: read when something wants it, moved by
-    /// its two events, and untouched by any other.
+    /// `live` is read when something uses it, and only changes with its own two
+    /// events.
     #[test]
     fn live_survives_other_events_and_starts_from_what_twitch_says() {
         let (mut t, socket, out) = welcomed(&["went_live", "cheered"]);
@@ -2481,7 +2066,7 @@ mod tests {
         let out = t.handle(cheer);
         assert_eq!(field(&out, "bits"), Some(Value::Number(5.0)));
         assert_eq!(field(&out, "live"), None, "unchanged, so unsent");
-        assert!(t.stream_live);
+        assert!(t.cx().with(|s| s.stream_live));
         let out = t.handle(Event::Received {
             id: socket,
             data: Data::Text(
@@ -2512,7 +2097,7 @@ mod tests {
         assert_eq!(
             carried.as_deref(),
             Some(message.as_str()),
-            "the whole message, past the old 64-byte cut"
+            "the whole message"
         );
         assert_eq!(
             t.manifest()
@@ -2525,17 +2110,17 @@ mod tests {
             Some(Shape::Text {
                 max: vrc_we_sdk::TEXT_MAX
             }),
-            "and the manifest says the payload holds any text"
+            "the manifest allows any message"
         );
     }
 
-    /// A chat message it sent comes back without a signal, whether its echo
-    /// arrives before Twitch answers the send or after; the person's own
-    /// message from the same account still signals.
+    /// A chat message the extension sent doesn't signal when it arrives as an
+    /// event, before or after Twitch's answer. A message the user typed does,
+    /// although it is from the same account.
     #[test]
     fn its_own_chat_messages_never_signal() {
         let (mut t, socket, _) = welcomed(&["chatted"]);
-        let chat = |t: &mut Twitch, id: u64, text: &str| {
+        let chat = |t: &mut Module, id: u64, text: &str| {
             let out = t.handle(Event::Call {
                 id,
                 method: "chat".into(),
@@ -2544,7 +2129,7 @@ mod tests {
             });
             request_to(&out, protocol::CHAT_URL)
         };
-        let echo = |t: &mut Twitch, message_id: &str, text: &str| {
+        let echo = |t: &mut Module, message_id: &str, text: &str| {
             let out = t.handle(Event::Received {
                 id: socket,
                 data: Data::Text(format!(
@@ -2561,14 +2146,53 @@ mod tests {
         assert!(!echo(&mut t, "m1", "thanks"), "its echo after the answer");
         chat(&mut t, 2, "welcome");
         assert!(!echo(&mut t, "m2", "welcome"), "its echo before the answer");
-        assert!(echo(&mut t, "m3", "thanks"), "the person typed it themself");
+        assert!(echo(&mut t, "m3", "thanks"), "the user typed it themself");
     }
 
-    /// Two messages with the same text are two sends: a signal counts sends,
-    /// not values, so the second one signals too. A field holds a value, so
-    /// an unchanged one publishes nothing and cannot tell them apart. An
-    /// EventSub redelivery of one message carries the same envelope id and is
-    /// the one thing dropped.
+    /// Two messages with the same text can arrive before Twitch has answered
+    /// either.
+    #[test]
+    fn two_equal_messages_of_its_own_never_signal() {
+        let (mut t, socket, _) = welcomed(&["chatted"]);
+        let chat = |t: &mut Module, id: u64| {
+            let out = t.handle(Event::Call {
+                id,
+                method: "chat".into(),
+                args: vec![Value::Text("hi".into())],
+                from: None,
+            });
+            request_to(&out, protocol::CHAT_URL)
+        };
+        let (first, second) = (chat(&mut t, 1), chat(&mut t, 2));
+        let echo = |t: &mut Module, id: &str| {
+            let out = t.handle(Event::Received {
+                id: socket,
+                data: Data::Text(format!(
+                    r#"{{"metadata":{{"message_type":"notification","message_id":"n-{id}","subscription_type":"channel.chat.message"}},"payload":{{"event":{{"message_id":"{id}","chatter_user_id":"1337","message":{{"text":"hi"}}}}}}}}"#
+                )),
+            });
+            out.iter().any(|c| matches!(c, Command::Signal { .. }))
+        };
+        let sent = |id: &str| {
+            let body = format!(r#"{{"data":[{{"message_id":"{id}","is_sent":true}}]}}"#);
+            answer(200, &body)
+        };
+        assert!(!echo(&mut t, "m1"));
+        t.handle(Event::Http {
+            id: first,
+            response: sent("m1"),
+        });
+        assert!(!echo(&mut t, "m2"));
+        t.handle(Event::Http {
+            id: second,
+            response: sent("m2"),
+        });
+        assert!(echo(&mut t, "m3"), "the user typed it themself");
+    }
+
+    /// Every message signals, even with the same text as the last one. The field
+    /// is only sent when its value changes. An event that Twitch delivers twice
+    /// has the same id and is ignored.
     #[test]
     fn two_identical_chat_messages_each_signal() {
         let (mut t, socket, _) = welcomed(&["chatted"]);
@@ -2587,25 +2211,25 @@ mod tests {
                 .count()
         };
         assert_eq!(signals(&first), 1, "the first message signals");
-        assert_eq!(signals(&second), 1, "the same text again signals again");
+        assert_eq!(signals(&second), 1, "the same text signals again");
         assert_eq!(
             signals(&redelivered),
             0,
-            "a redelivery of one message is dropped"
+            "an event that arrives twice is ignored"
         );
         assert!(
             !second
                 .iter()
                 .any(|c| matches!(c, Command::Field { name, .. } if name == "message")),
-            "an unchanged field publishes nothing, so a condition on it never moves"
+            "an unchanged field isn't sent"
         );
     }
 
-    /// A press before Twitch answers doesn't ask twice, and an answer to a
-    /// cancelled sign-in stores nothing.
+    /// Pressing Connect twice asks once, and an answer to a cancelled sign-in
+    /// isn't stored.
     #[test]
     fn a_device_sign_in_asks_once_and_a_cancelled_one_stays_cancelled() {
-        let mut t = Twitch::default();
+        let mut t = Module::default();
         let press = |id: &str| Event::Ui {
             page: PAGE.into(),
             event: UiEvent::Pressed { id: id.into() },
@@ -2626,10 +2250,8 @@ mod tests {
             ),
         });
         assert!(page(&out).is_some_and(|p| p.contains("twitch.tv/activate")));
-        let out = t.handle(Event::Timer {
-            id: "device-poll".into(),
-            at_ms: 0,
-        });
+        let pace = timer(&out, Duration::from_millis(5_000)).expect("Twitch's own pace");
+        let out = fire(&mut t, pace);
         let poll = request_to(&out, protocol::TOKEN_URL);
         t.handle(press("cancel"));
         let out = t.handle(Event::Http {
@@ -2641,30 +2263,28 @@ mod tests {
         });
         assert!(
             !out.iter().any(|c| matches!(c, Command::StoreSecret { .. })),
-            "the late approval stores nothing: {out:?}"
+            "a late approval isn't stored: {out:?}"
         );
     }
 
     #[test]
     fn an_approved_sign_in_keeps_both_tokens_and_then_names_the_account() {
-        let mut t = Twitch::default();
+        let mut t = Module::default();
         let out = t.handle(Event::Ui {
             page: PAGE.into(),
             event: UiEvent::Pressed {
                 id: "connect".into(),
             },
         });
-        t.handle(Event::Http {
+        let out = t.handle(Event::Http {
             id: request_to(&out, protocol::DEVICE_URL),
             response: answer(
                 200,
                 r#"{"device_code":"dc","expires_in":1800,"interval":5,"user_code":"A","verification_uri":"https://www.twitch.tv/activate"}"#,
             ),
         });
-        let out = t.handle(Event::Timer {
-            id: "device-poll".into(),
-            at_ms: 0,
-        });
+        let pace = timer(&out, Duration::from_millis(5_000)).expect("Twitch's own pace");
+        let out = fire(&mut t, pace);
         let out = t.handle(Event::Http {
             id: request_to(&out, protocol::TOKEN_URL),
             response: answer(
@@ -2680,11 +2300,13 @@ mod tests {
             .iter()
             .any(|c| matches!(c, Command::StoreSecret { slot, value }
             if slot == SECRET_REFRESH && value == "ref")));
-        assert!(t.device.is_none(), "the waiting code is spent");
-        let out = t.handle(Event::Timer {
-            id: "after-token".into(),
-            at_ms: 0,
-        });
+        assert!(
+            t.cx()
+                .with(|s| s.signing.is_none() && s.approve_at.is_none()),
+            "the code isn't needed any more"
+        );
+        let beat = timer(&out, Duration::from_millis(500)).expect("a beat");
+        let out = fire(&mut t, beat);
         let out = t.handle(Event::Http {
             id: request_to(&out, protocol::VALIDATE_URL),
             response: validated(&[]),
@@ -2693,54 +2315,24 @@ mod tests {
         assert!(page(&out).is_some_and(|p| p.contains("Signed in as streamer")));
     }
 
-    #[test]
-    fn a_check_arms_the_renewal_from_the_tokens_own_life() {
-        let mut t = Twitch::default();
-        t.handle(Event::Start);
-        let out = t.handle(Event::SecretLoaded {
-            slot: SECRET_AUTH.into(),
-            value: Some("Bearer x".into()),
-        });
-        let out = t.handle(Event::Http {
-            id: request_to(&out, protocol::VALIDATE_URL),
-            response: validated(&[]),
-        });
-        assert!(
-            out.iter()
-                .any(|c| matches!(c, Command::Timer { id, after_ms }
-                if id == "refresh" && *after_ms == 3_540_000)),
-            "an hour less the minute it renews ahead: {out:?}"
-        );
-    }
-
-    /// Unreachable is not refused: the check goes again, and nothing reads as
-    /// signed out while it does.
+    /// If Twitch can't be reached the check is repeated, and it doesn't read as
+    /// signed out meanwhile.
     #[test]
     fn a_check_that_cant_reach_twitch_goes_again() {
-        let mut t = Twitch::default();
-        t.handle(Event::Start);
-        let out = t.handle(Event::SecretLoaded {
-            slot: SECRET_AUTH.into(),
-            value: Some("Bearer x".into()),
-        });
+        let (mut t, check) = launched(None);
         let out = t.handle(Event::Http {
-            id: request_to(&out, protocol::VALIDATE_URL),
+            id: check,
             response: Err("no route".into()),
         });
-        assert!(out
-            .iter()
-            .any(|c| matches!(c, Command::Timer { id, .. } if id == "after-token")));
-        assert_eq!(t.login, Login::Checking);
+        assert!(timer(&out, RETRY).is_some());
+        assert_eq!(login(&t), Login::Checking);
         assert_eq!(field(&out, "error"), Some(Value::Text("no route".into())));
     }
 
     #[test]
     fn a_spent_refresh_token_says_what_twitch_said_and_keeps_the_account() {
-        let mut t = signed_in(&[]);
-        let out = t.handle(Event::Timer {
-            id: "refresh".into(),
-            at_ms: 0,
-        });
+        let (mut t, due) = signs_in(&[]);
+        let out = fire(&mut t, due);
         assert!(out
             .iter()
             .any(|c| matches!(c, Command::LoadSecret { slot } if slot == SECRET_REFRESH)));
@@ -2755,19 +2347,16 @@ mod tests {
                 r#"{"error":"invalid_grant","message":"Invalid refresh token"}"#,
             ),
         });
-        assert_eq!(t.error.as_deref(), Some("Invalid refresh token"));
-        assert_eq!(t.login, Login::Expired);
+        assert_eq!(error(&t).as_deref(), Some("Invalid refresh token"));
+        assert_eq!(login(&t), Login::Expired);
         assert_eq!(line(&out), Some((Tone::Bad, "Sign-in expired".to_owned())));
         assert!(page(&out).is_some_and(|p| p.contains("connect")));
     }
 
-    /// A renewal of a signed-in module, at its request.
-    fn renewing() -> (Twitch, u64) {
-        let mut t = signed_in(&[]);
-        t.handle(Event::Timer {
-            id: "refresh".into(),
-            at_ms: 0,
-        });
+    /// A signed-in module that is renewing its token, and the request.
+    fn renewing() -> (Module, u64) {
+        let (mut t, due) = signs_in(&[]);
+        fire(&mut t, due);
         let out = t.handle(Event::SecretLoaded {
             slot: SECRET_REFRESH.into(),
             value: Some("r1".into()),
@@ -2776,8 +2365,8 @@ mod tests {
         (t, id)
     }
 
-    /// Twitch spends the old refresh token as it answers, so the answer's is
-    /// the only one left.
+    /// The old refresh token stops working once Twitch answers, so the new one
+    /// must be stored.
     #[test]
     fn reconnect_keeps_the_token_a_renewal_under_way_brings() {
         let (mut t, id) = renewing();
@@ -2808,12 +2397,8 @@ mod tests {
                 id,
                 response: answer(status, "{}"),
             });
-            assert_eq!(t.login, Login::In, "{status}");
-            assert!(
-                out.iter()
-                    .any(|c| matches!(c, Command::Timer { id, .. } if id == "refresh")),
-                "{status} goes again"
-            );
+            assert_eq!(login(&t), Login::In, "{status}");
+            assert!(timer(&out, RETRY_MAX).is_some(), "{status} goes again");
         }
         for status in [400, 401] {
             let (mut t, id) = renewing();
@@ -2821,41 +2406,64 @@ mod tests {
                 id,
                 response: answer(status, "{}"),
             });
-            assert_eq!(t.login, Login::Expired, "{status}");
+            assert_eq!(login(&t), Login::Expired, "{status}");
         }
     }
 
     #[test]
-    fn a_refresh_token_that_cant_be_read_is_no_refusal() {
-        let mut t = signed_in(&[]);
-        t.handle(Event::Timer {
-            id: "refresh".into(),
-            at_ms: 0,
+    fn every_failed_renewal_is_logged_and_then_the_one_that_worked() {
+        let logged = |out: Vec<Command>| -> Vec<String> {
+            let texts = out.into_iter().filter_map(|c| match c {
+                Command::Log { text } => Some(text),
+                _ => None,
+            });
+            texts.collect()
+        };
+        let (mut t, mut id) = renewing();
+        for _ in 0..2 {
+            let out = t.handle(Event::Http {
+                id,
+                response: answer(503, "{}"),
+            });
+            let again = timer(&out, RETRY_MAX).unwrap();
+            assert_eq!(logged(out), ["the renewal failed (503)"]);
+            fire(&mut t, again);
+            let out = t.handle(Event::SecretLoaded {
+                slot: SECRET_REFRESH.into(),
+                value: Some("r1".into()),
+            });
+            id = request_to(&out, protocol::TOKEN_URL);
+        }
+        let out = t.handle(Event::Http {
+            id,
+            response: answer(200, r#"{"access_token":"a2"}"#),
         });
+        assert_eq!(logged(out), ["Token renewed"]);
+    }
+
+    #[test]
+    fn a_refresh_token_that_cant_be_read_is_no_refusal() {
+        let (mut t, due) = signs_in(&[]);
+        fire(&mut t, due);
         let out = t.handle(Event::SecretLoaded {
             slot: SECRET_REFRESH.into(),
             value: None,
         });
-        assert_eq!(t.login, Login::Out);
+        assert_eq!(login(&t), Login::Out);
         assert!(page(&out).is_some_and(|p| p.contains("reconnect")));
     }
 
     #[test]
-    fn a_dead_token_asks_for_a_renewal_rather_than_showing_a_failure() {
-        let mut t = Twitch::default();
-        t.handle(Event::Start);
-        let out = t.handle(Event::SecretLoaded {
-            slot: SECRET_AUTH.into(),
-            value: Some("Bearer x".into()),
-        });
+    fn an_expired_token_is_renewed_without_showing_an_error() {
+        let (mut t, check) = launched(None);
         let out = t.handle(Event::Http {
-            id: request_to(&out, protocol::VALIDATE_URL),
+            id: check,
             response: answer(401, r#"{"message":"Invalid OAuth token"}"#),
         });
         assert!(out
             .iter()
             .any(|c| matches!(c, Command::LoadSecret { slot } if slot == SECRET_REFRESH)));
-        assert!(t.error.is_none(), "{:?}", t.error);
+        assert_eq!(error(&t), None);
     }
 
     #[test]
@@ -2936,21 +2544,41 @@ mod tests {
         assert!(replied(&out, 13, true));
     }
 
+    /// Twitch counts characters, which can be up to four bytes each.
+    #[test]
+    fn a_text_is_measured_in_characters() {
+        let mut t = signed_in(&[]);
+        let mut sends = |method: &str, texts: &[String]| {
+            let args = texts.iter().map(|text| text.as_str().into()).collect();
+            replied(&call(&mut t, 1, method, args), 1, true)
+        };
+        assert!(sends("chat", &["🦊".repeat(500)]));
+        assert!(!sends("chat", &["🦊".repeat(501)]));
+        let poll = |title, choice| ["に".repeat(title), "は".repeat(choice), "い".into()];
+        assert!(sends("poll", &poll(60, 25)));
+        assert!(!sends("poll", &poll(61, 25)));
+        assert!(!sends("poll", &poll(60, 26)), "no choice is left out");
+    }
+
     #[test]
     fn actions_refuse_what_twitch_would() {
-        let mut t = Twitch::default();
+        let mut t = Module::default();
 
         let out = call(&mut t, 20, "announce", vec![Value::Text(String::new())]);
         assert!(replied(&out, 20, false));
-        assert!(t.error.as_deref().unwrap_or("").contains("1 to 500"));
+        let text = error(&t).unwrap_or_default();
+        assert!(text.contains("can't be empty"));
+        assert!(out.contains(&Command::Log { text }));
 
         let out = call(&mut t, 21, "title", vec![Value::Text("x".repeat(141))]);
         assert!(replied(&out, 21, false));
-        assert!(t.error.as_deref().unwrap_or("").contains("1 to 140"));
+        assert!(error(&t)
+            .unwrap_or_default()
+            .contains("up to 140 characters"));
 
         let out = call(&mut t, 22, "commercial", vec![Value::Number(45.0)]);
         assert!(replied(&out, 22, false));
-        assert!(t.error.as_deref().unwrap_or("").contains("30 to 180"));
+        assert!(error(&t).unwrap_or_default().contains("30 to 180"));
 
         let out = call(
             &mut t,
@@ -2959,7 +2587,7 @@ mod tests {
             vec![Value::Text("Shoes?".into()), Value::Text("Yes".into())],
         );
         assert!(replied(&out, 23, false));
-        assert!(t.error.as_deref().unwrap_or("").contains("two choices"));
+        assert!(error(&t).unwrap_or_default().contains("two choices"));
 
         let out = call(
             &mut t,
@@ -2977,9 +2605,9 @@ mod tests {
         );
         assert!(replied(&out, 24, false));
         assert!(
-            t.error.as_deref().unwrap_or("").contains("15 to 1800"),
-            "a short poll is refused, not clamped: {:?}",
-            t.error
+            error(&t).unwrap_or_default().contains("15 to 1800"),
+            "a poll that is too short is refused: {:?}",
+            error(&t)
         );
     }
 
@@ -3024,7 +2652,7 @@ mod tests {
         assert!(out.iter().any(|c| matches!(c, Command::Http { method, url, body: Some(Data::Text(b)), .. }
             if method == "POST" && url == protocol::CHAT_URL && b.contains("\"sender_id\":\"1337\""))));
 
-        let mut logged_out = Twitch::default();
+        let mut logged_out = Module::default();
         let out = logged_out.handle(Event::Call {
             id: 5,
             method: "chat".into(),
@@ -3041,7 +2669,7 @@ mod tests {
     }
 
     #[test]
-    fn a_redemption_reaches_the_fields_a_mapping_conditions_on() {
+    fn a_redemption_sets_its_fields() {
         let (mut t, socket, _) = welcomed(&["redeemed"]);
         let out = t.handle(Event::Received {
             id: socket,
@@ -3063,12 +2691,12 @@ mod tests {
             out.iter()
                 .any(|c| matches!(c, Command::Signal { name, value }
                 if name == "redeemed" && *value == Value::Text("Dance".into()))),
-            "and its signal carries the reward, which is what a mapping matches on"
+            "the signal has the reward's title"
         );
     }
 
     #[test]
-    fn a_number_group_signal_carries_its_number() {
+    fn a_signal_with_a_number_sends_it() {
         let (mut t, socket, _) = welcomed(&["cheered"]);
         let out = t.handle(Event::Received {
             id: socket,
@@ -3092,7 +2720,7 @@ mod tests {
                 .find(|s| s.name == "hype")
                 .map(|s| s.payload.clone()),
             Some(Shape::Number(None)),
-            "and the manifest says so"
+            "the manifest says so too"
         );
     }
 
@@ -3120,7 +2748,7 @@ mod tests {
             out.iter()
                 .any(|c| matches!(c, Command::Signal { name, value }
                 if name == "poll_ended" && *value == Value::Text("No".into()))),
-            "the winner is what a mapping matches: {out:?}"
+            "the signal has the winner: {out:?}"
         );
     }
 
@@ -3138,7 +2766,7 @@ mod tests {
             out.iter()
                 .any(|c| matches!(c, Command::Signal { name, value }
                 if name == "gifted" && *value == Value::Number(5.0))),
-            "five gifts, not five months: {out:?}"
+            "the signal has the number of gifts: {out:?}"
         );
         assert_eq!(
             field(&out, "tier"),

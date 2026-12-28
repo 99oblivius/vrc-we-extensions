@@ -1,24 +1,23 @@
-//! The module's page and its status bar line, from a snapshot of the module.
+//! The page and the status line.
 
 use vrc_we_sdk::{Button, Flow, Node, Slider, Status, Tone};
 
 use crate::protocol::Device;
 
-/// The packaged icon: Intiface's logo.
+/// The name of the icon with Intiface's logo.
 pub(crate) const LOGO: &str = "intiface";
 
-/// What the connection comes to.
+/// The state to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {
-    /// A first try is on its way.
     Connecting,
-    /// Nothing answers on its port, and it keeps looking quietly.
+    /// Nothing answers. It keeps trying.
     NotRunning,
-    /// Intiface answered and has nothing to drive yet.
+    /// Connected to Intiface, without a device.
     Waiting,
-    /// Intiface answered and has a device.
+    /// Connected, with a device.
     Connected,
-    /// Intiface refused this client, which holds until Reconnect.
+    /// Refused by Intiface. It waits for Reconnect.
     Refused,
 }
 
@@ -26,34 +25,25 @@ pub(crate) struct Snapshot<'a> {
     pub state: State,
     pub devices: &'a [Device],
     pub scanning: bool,
-    /// The strongest this person allows, none until it has been read.
+    /// Strongest allowed. `None` until it is loaded.
     pub limit: Option<f64>,
     pub running: bool,
     pub error: Option<&'a str>,
 }
 
-/// The line in the status bar, with the logo.
+/// The line in the status bar.
 pub(crate) fn bar(state: State) -> Status {
-    Status {
-        icon: Some(LOGO.into()),
-        ..line(state)
-    }
+    line(state).icon(LOGO)
 }
 
 /// The line at the top of the page.
 fn line(state: State) -> Status {
-    let (tone, label) = match state {
-        State::Connecting => (Tone::Waiting, "Connecting"),
-        State::NotRunning => (Tone::Idle, "Not running"),
-        State::Waiting => (Tone::Waiting, "Waiting for a device"),
-        State::Connected => (Tone::Good, "Connected"),
-        State::Refused => (Tone::Bad, "Refused this client"),
-    };
-    Status {
-        tone,
-        label: label.into(),
-        icon: None,
-        page: None,
+    match state {
+        State::Connecting => Status::new(Tone::Waiting, "Connecting"),
+        State::NotRunning => Status::new(Tone::Idle, "Not running"),
+        State::Waiting => Status::new(Tone::Waiting, "Waiting for a device"),
+        State::Connected => Status::new(Tone::Good, "Connected"),
+        State::Refused => Status::new(Tone::Bad, "Refused this client"),
     }
 }
 
@@ -61,9 +51,9 @@ pub(crate) fn view(s: &Snapshot) -> Node {
     let mut rows: Vec<Node> = vec![line(s.state).into()];
     match s.state {
         State::NotRunning => {
-            rows.push("Start Intiface Central and its server, at any time.".into())
+            rows.push("Start Intiface Central and its server. It connects on its own.".into())
         }
-        State::Waiting => rows.push("Turn a device on, or scan for one.".into()),
+        State::Waiting => rows.push("Turn on a device, or scan for one.".into()),
         _ => {}
     }
     rows.extend(s.devices.iter().map(|d| Node::from(d.name.as_str())));

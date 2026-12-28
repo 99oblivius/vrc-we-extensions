@@ -1,13 +1,20 @@
-//! What the client checks in a manifest, and what a call or a write is held
-//! to. The types live in the crate root; this module is the rules over them.
+//! The checks the client makes on manifests, calls and values.
+
+use std::collections::HashSet;
 
 use crate::*;
 
-/// A manifest the client refuses.
+/// Why the client refuses a manifest.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ManifestError {
-    #[error("\"{0}\" isn't a valid name")]
-    BadName(String),
+    #[error("the {what} \"{name}\" isn't valid: it must be {rule}")]
+    BadName {
+        /// What it names.
+        what: &'static str,
+        name: String,
+        rule: &'static str,
+    },
     #[error("\"{0}\" is declared twice")]
     Duplicate(String),
     #[error("\"{0}\" has no type")]
@@ -16,13 +23,15 @@ pub enum ManifestError {
     BadShape(String),
     #[error("its {0} is too long or unreadable, or its address isn't https")]
     BadDetail(&'static str),
+    #[error("it sets `players` without `game`, which it needs")]
+    PlayersWithoutGame,
     #[error("the summary of \"{0}\" is longer than {SUMMARY_MAX} characters or unreadable")]
     BadSummary(String),
     #[error("{method} declares a required parameter \"{param}\" after an optional one")]
     RequiredAfterOptional { method: String, param: String },
     #[error("{method} moves \"{field}\", which isn't a writable field")]
     MovesUnknown { method: String, field: String },
-    #[error("\"{0}\" isn't an OSC prefix it may use")]
+    #[error("\"{0}\" isn't an OSC address, or the start of one ending in \"/\"")]
     BadPrefix(String),
     #[error("its terms are unusable: {0}")]
     BadTerms(String),
@@ -32,7 +41,7 @@ pub enum ManifestError {
     BadCondition(String),
     #[error("it declares more than {SECRETS_MAX} secret slots")]
     TooManySecrets,
-    #[error("it declares more than {OSC_PREFIXES_MAX} OSC prefixes to read or to write")]
+    #[error("it declares more than {OSC_PREFIXES_MAX} OSC addresses to read or to write")]
     TooManyPrefixes,
     #[error("it declares more than {PAGES_MAX} pages")]
     TooManyPages,
@@ -41,9 +50,11 @@ pub enum ManifestError {
     #[error("it declares more than {NET_GRANTS_MAX} network grants")]
     TooManyNetGrants,
     #[error(
-        "network grant {0} names no address mask, mDNS name or domain it may use, or no ports"
+        "Bluetooth grant {0} is one too many, repeats another, or names no service it may use"
     )]
-    BadNetGrant(usize),
+    BadBtGrant(usize),
+    #[error("network grant {at} (counted from 0) isn't valid: {why}")]
+    BadNetGrant { at: usize, why: &'static str },
     #[error("\"{0}\" isn't a log prefix: some text of at most {LOG_PREFIX_MAX} bytes without control characters")]
     BadLogPrefix(String),
     #[error("@{0} declares more than {FIELDS_MAX} fields, {METHODS_MAX} methods, {SIGNALS_MAX} signals or {PARAMS_MAX} parameters to a method")]
@@ -54,7 +65,7 @@ pub enum ManifestError {
     BadIcon(String),
 }
 
-/// A call or a write the client refuses.
+/// Why the client refuses a call or a write.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum CheckError {
     #[error("no field \"{0}\"")]
@@ -63,6 +74,8 @@ pub enum CheckError {
     ReadOnly(String),
     #[error("no method \"{0}\"")]
     UnknownMethod(String),
+    #[error("no signal \"{0}\"")]
+    UnknownSignal(String),
     #[error("{method} takes {arity} argument{}, not {got}", .arity.plural())]
     Arity {
         method: String,
@@ -91,9 +104,12 @@ pub enum CheckError {
     },
 }
 
-/// The argument counts a call accepts: every count from `min` through
-/// `max`. Optional parameters form a trailing suffix, so a count never
-/// leaves a required parameter for the client to fill in.
+/// Why the client refuses a command, in words ([`Command::check`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct CommandError(String);
+
+/// How many arguments a method takes, from `min` to `max`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Arity {
     pub min: usize,
@@ -101,12 +117,11 @@ pub struct Arity {
 }
 
 impl Arity {
-    /// Whether a call passing `args` arguments fits.
     pub fn accepts(self, args: usize) -> bool {
         (self.min..=self.max).contains(&args)
     }
 
-    /// What a count's noun ends in: only exactly one is singular.
+    /// The ending of "argument" in a message: empty for exactly one.
     pub fn plural(self) -> &'static str {
         if (self.min, self.max) == (1, 1) {
             ""
@@ -127,9 +142,7 @@ impl std::fmt::Display for Arity {
 }
 
 impl Method {
-    /// The argument counts a call of it accepts. Only trailing optional
-    /// parameters may be left out, so a required one after an optional one
-    /// is never filled in on the caller's behalf.
+    /// How many arguments it takes. Optional parameters can be left out.
     pub fn arity(&self) -> Arity {
         let max = self.params.len();
         let trailing = self.params.iter().rev().take_while(|p| p.optional).count();
@@ -140,9 +153,8 @@ impl Method {
     }
 }
 
-/// A Wex identifier: a letter or `_`, then letters, digits or `_`.
-/// Whether `name` is an identifier: an ASCII letter or `_`, then ASCII
-/// letters, digits and `_`.
+/// Whether `name` is an identifier: letters, digits and `_`, not starting with
+/// a digit. ASCII only.
 pub fn is_ident(name: &str) -> bool {
     let mut chars = name.chars();
     chars
@@ -151,40 +163,86 @@ pub fn is_ident(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// A name people read: 1 to 64 bytes, no control characters, not blank.
-/// A window's title is one.
+/// Whether `id` can name a page, a window or a modal: an identifier of at most
+/// 64 bytes.
+pub fn is_view_id(id: &str) -> bool {
+    id.len() <= 64 && is_ident(id)
+}
+
+/// Whether `name` is a valid label: readable text of 1 to 64 bytes.
 pub fn is_label(name: &str) -> bool {
     is_text_label(name, 64)
 }
 
-/// Text people read: 1 to `max` bytes, no control characters, not blank.
+/// Whether `text` is readable ([`is_readable`]), not blank and at most `max`
+/// bytes.
 pub(crate) fn is_text_label(text: &str, max: usize) -> bool {
-    text.len() <= max && !text.trim().is_empty() && !text.chars().any(char::is_control)
+    text.len() <= max && !text.trim().is_empty() && text.chars().all(is_readable)
 }
 
-/// A summary: one readable line of at most [`SUMMARY_MAX`] characters.
+/// Whether `c` is visible in a line of text. Control characters, line breaks,
+/// invisible characters and those that reorder text aren't.
+pub fn is_readable(c: char) -> bool {
+    !(c.is_control()
+        || matches!(c,
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            | '\u{e0000}'..='\u{e0fff}'))
+}
+
+/// Whether `text` is one readable line of at most [`SUMMARY_MAX`] characters.
 fn is_summary(text: &str) -> bool {
     text.chars().count() <= SUMMARY_MAX && is_text_label(text, text.len())
 }
 
-/// The longest label a list item takes, in bytes.
+/// The longest label of a list item, in bytes.
 pub const OPTION_LABEL_MAX: usize = 256;
 
-/// A namespace name: an identifier in capitals (`CAMERA`).
+/// Whether `name` is an identifier in capitals.
 fn is_namespace_name(name: &str) -> bool {
     is_ident(name) && !name.chars().any(|c| c.is_ascii_lowercase())
 }
 
-/// An OSC prefix: an address followed by `/`, never reaching avatar
-/// addresses in any case.
+/// Whether `prefix` is an OSC address, one followed by `/`, or `/` alone.
 fn is_prefix(prefix: &str) -> bool {
-    prefix.strip_suffix('/').is_some_and(is_osc_address)
-        && !prefix.to_ascii_lowercase().starts_with("/avatar/")
+    prefix == "/" || is_osc_address(prefix.strip_suffix('/').unwrap_or(prefix))
 }
 
-/// A literal OSC address of at most [`OSC_ADDR_MAX`] bytes: `/`-separated
-/// parts, none empty, of printable ASCII without the characters OSC 1.0
-/// reserves for patterns and type tags.
+/// Whether `prefix` covers `addr`: every address under one that ends in `/`,
+/// else that address only.
+fn covers(prefix: &str, addr: &str) -> bool {
+    match prefix.ends_with('/') {
+        true => addr.starts_with(prefix),
+        false => addr == prefix,
+    }
+}
+
+const IDENT: &str = "letters, digits and `_`, not starting with a digit";
+const CAPITALS: &str = "capitals, digits and `_`, not starting with a digit";
+const KEY: &str =
+    "at most 64 letters, digits and `_`, not starting with a digit, and no Windows device name";
+const VIEW_ID: &str = "at most 64 letters, digits and `_`, not starting with a digit";
+const LABEL: &str = "one line of 1 to 64 bytes of visible text";
+
+/// Returns an error for `name`, which names a `what`, unless it is `valid`.
+fn named(
+    what: &'static str,
+    name: &str,
+    valid: bool,
+    rule: &'static str,
+) -> Result<(), ManifestError> {
+    match valid {
+        true => Ok(()),
+        false => Err(ManifestError::BadName {
+            what,
+            name: name.to_owned(),
+            rule,
+        }),
+    }
+}
+
+/// Whether `addr` is an OSC address of at most [`OSC_ADDR_MAX`] bytes, without
+/// pattern characters or empty parts.
 pub(crate) fn is_osc_address(addr: &str) -> bool {
     addr.len() <= OSC_ADDR_MAX
         && addr.strip_prefix('/').is_some_and(|parts| {
@@ -197,8 +255,7 @@ pub(crate) fn is_osc_address(addr: &str) -> bool {
         })
 }
 
-/// A field's or a parameter's shape: something, sound and within the
-/// ceilings.
+/// Whether `shape` can be used for a field or a parameter.
 fn check_shape(name: &str, shape: &Shape) -> Result<(), ManifestError> {
     if *shape == Shape::None {
         return Err(ManifestError::Untyped(name.to_owned()));
@@ -211,12 +268,8 @@ fn check_shape(name: &str, shape: &Shape) -> Result<(), ManifestError> {
 
 impl Manifest {
     pub fn validate(&self) -> Result<(), ManifestError> {
-        if !is_ident(&self.name) {
-            return Err(ManifestError::BadName(self.name.clone()));
-        }
-        if !is_label(&self.author) {
-            return Err(ManifestError::BadName(self.author.clone()));
-        }
+        named("name", &self.name, is_ident(&self.name), IDENT)?;
+        named("author", &self.author, is_label(&self.author), LABEL)?;
         if let Some(ns) = &self.namespace {
             ns.validate()?;
         }
@@ -235,6 +288,9 @@ impl Manifest {
             let usable = is_label(&t.label)
                 && (!t.inline.trim().is_empty() || !t.url.trim().is_empty())
                 && t.inline.len() <= TERMS_INLINE_MAX
+                && t.inline
+                    .chars()
+                    .all(|c| is_readable(c) || c.is_whitespace())
                 && (t.url.trim().is_empty() || t.url.starts_with("https://"))
                 && (t.sha256.is_empty()
                     || (t.sha256.len() == 64
@@ -260,13 +316,11 @@ impl Manifest {
             return Err(ManifestError::BadDetail("docs"));
         }
         if self.players && !self.game {
-            return Err(ManifestError::BadDetail("players"));
+            return Err(ManifestError::PlayersWithoutGame);
         }
         let mut labels: Vec<&str> = Vec::new();
         for a in &self.actions {
-            if !is_label(&a.label) {
-                return Err(ManifestError::BadName(a.label.clone()));
-            }
+            named("action label", &a.label, is_label(&a.label), LABEL)?;
             if labels.contains(&a.label.as_str()) {
                 return Err(ManifestError::Duplicate(a.label.clone()));
             }
@@ -287,9 +341,7 @@ impl Manifest {
             .map(|e| e.label.as_str())
             .collect();
         for c in &self.conditions {
-            if !is_label(&c.label) {
-                return Err(ManifestError::BadName(c.label.clone()));
-            }
+            named("condition label", &c.label, is_label(&c.label), LABEL)?;
             if labels.contains(&c.label.as_str()) {
                 return Err(ManifestError::Duplicate(c.label.clone()));
             }
@@ -308,12 +360,8 @@ impl Manifest {
             return Err(ManifestError::TooManyPages);
         }
         for page in &self.pages {
-            if !is_ident(&page.id) || page.id.len() > 64 {
-                return Err(ManifestError::BadName(page.id.clone()));
-            }
-            if !is_label(&page.title) {
-                return Err(ManifestError::BadName(page.title.clone()));
-            }
+            named("page id", &page.id, is_view_id(&page.id), VIEW_ID)?;
+            named("page title", &page.title, is_label(&page.title), LABEL)?;
             if pages.contains(&page.id.as_str()) {
                 return Err(ManifestError::Duplicate(page.id.clone()));
             }
@@ -325,8 +373,17 @@ impl Manifest {
         if self.network.len() > NET_GRANTS_MAX {
             return Err(ManifestError::TooManyNetGrants);
         }
-        if let Some(i) = self.network.iter().position(|g| !g.sound()) {
-            return Err(ManifestError::BadNetGrant(i));
+        for (at, grant) in self.network.iter().enumerate() {
+            grant
+                .check()
+                .map_err(|why| ManifestError::BadNetGrant { at, why })?;
+        }
+        let mut found: Vec<&crate::BtFind> = Vec::new();
+        for (i, g) in self.bluetooth.iter().enumerate() {
+            if i >= crate::BT_GRANTS_MAX || !g.sound() || found.contains(&&g.find) {
+                return Err(ManifestError::BadBtGrant(i));
+            }
+            found.push(&g.find);
         }
         if self.log_prefixes.len() > LOG_PREFIXES_MAX {
             return Err(ManifestError::TooManyLogPrefixes);
@@ -350,9 +407,7 @@ impl Manifest {
         }
         let mut slots: Vec<&str> = Vec::new();
         for slot in &self.secrets {
-            if !is_store_key(slot) {
-                return Err(ManifestError::BadName(slot.clone()));
-            }
+            named("secret slot", slot, is_store_key(slot), KEY)?;
             if slots.contains(&slot.as_str()) {
                 return Err(ManifestError::Duplicate(slot.clone()));
             }
@@ -361,33 +416,45 @@ impl Manifest {
         Ok(())
     }
 
-    /// Whether it declares secret slot `slot`.
     pub fn has_secret(&self, slot: &str) -> bool {
         self.secrets.iter().any(|s| s == slot)
     }
 
-    /// Whether it declares page `id`.
+    /// Whether a grant lets the user pick devices of `kind` for it.
+    pub fn may_pick(&self, kind: &DeviceKind) -> bool {
+        match kind {
+            DeviceKind::Network(service) => self
+                .network
+                .iter()
+                .any(|g| matches!(&g.to, NetTo::Device(s) if s == service)),
+            DeviceKind::Bluetooth(find) => self.bluetooth.iter().any(|g| g.find == *find),
+        }
+    }
+
     pub fn has_page(&self, id: &str) -> bool {
         self.pages.iter().any(|p| p.id == id)
     }
 
-    /// Whether it receives `addr`.
+    /// Whether it receives OSC messages for `addr`.
     pub fn reads(&self, addr: &str) -> bool {
-        self.osc_read.iter().any(|p| addr.starts_with(p.as_str()))
+        self.osc_read.iter().any(|p| covers(p, addr))
     }
 
-    /// Whether it may send to `addr`.
+    /// Whether it may send OSC messages to `addr`.
     pub fn writes(&self, addr: &str) -> bool {
-        self.osc_write.iter().any(|p| addr.starts_with(p.as_str()))
+        self.osc_write.iter().any(|p| covers(p, addr))
     }
 }
 
 impl Namespace {
-    /// Fields, methods and events share one name set.
+    /// Checks the names, shapes and limits.
     pub fn validate(&self) -> Result<(), ManifestError> {
-        if !is_namespace_name(&self.name) {
-            return Err(ManifestError::BadName(self.name.clone()));
-        }
+        named(
+            "namespace",
+            &self.name,
+            is_namespace_name(&self.name),
+            CAPITALS,
+        )?;
         if self.fields.len() > FIELDS_MAX
             || self.methods.len() > METHODS_MAX
             || self.signals.len() > SIGNALS_MAX
@@ -399,13 +466,11 @@ impl Namespace {
         let names = self
             .fields
             .iter()
-            .map(|f| &f.name)
-            .chain(self.methods.iter().map(|m| &m.name))
-            .chain(self.signals.iter().map(|e| &e.name));
-        for name in names {
-            if !is_ident(name) {
-                return Err(ManifestError::BadName(name.clone()));
-            }
+            .map(|f| ("field", &f.name))
+            .chain(self.methods.iter().map(|m| ("method", &m.name)))
+            .chain(self.signals.iter().map(|e| ("signal", &e.name)));
+        for (what, name) in names {
+            named(what, name, is_ident(name), IDENT)?;
             if seen.contains(&name.as_str()) {
                 return Err(ManifestError::Duplicate(name.clone()));
             }
@@ -425,9 +490,7 @@ impl Namespace {
             check_shape(&f.name, &f.shape)?;
         }
         for e in &self.signals {
-            if !is_label(&e.label) {
-                return Err(ManifestError::BadName(e.label.clone()));
-            }
+            named("signal label", &e.label, is_label(&e.label), LABEL)?;
             if e.payload != Shape::None {
                 check_shape(&e.name, &e.payload)?;
             }
@@ -436,9 +499,7 @@ impl Namespace {
             let mut params: Vec<&str> = Vec::new();
             let mut optional = false;
             for p in &m.params {
-                if !is_ident(&p.name) {
-                    return Err(ManifestError::BadName(p.name.clone()));
-                }
+                named("parameter", &p.name, is_ident(&p.name), IDENT)?;
                 if params.contains(&p.name.as_str()) {
                     return Err(ManifestError::Duplicate(p.name.clone()));
                 }
@@ -476,7 +537,7 @@ impl Namespace {
         Ok(())
     }
 
-    /// The value a write of `field` delivers: typed, finite and clamped.
+    /// Checks a value that someone sets a field to, and clamps its numbers.
     pub fn check_write(&self, field: &str, value: Value) -> Result<Value, CheckError> {
         let f = self
             .fields
@@ -489,21 +550,29 @@ impl Namespace {
         f.shape.check(&f.name, value)
     }
 
-    /// A value the extension publishes for `field`, if it fits: none
-    /// always does.
-    pub fn check_published(&self, field: &str, value: Value) -> Option<Value> {
-        let f = self.fields.iter().find(|f| f.name == field)?;
+    /// Checks a value the extension sets a field to, and clamps its numbers.
+    /// None is always allowed.
+    pub fn check_published(&self, field: &str, value: Value) -> Result<Value, CheckError> {
+        let f = self
+            .fields
+            .iter()
+            .find(|f| f.name == field)
+            .ok_or_else(|| CheckError::UnknownField(field.to_owned()))?;
         f.shape.check_result(&f.name, value)
     }
 
-    /// The payload the extension sends with signal `name`, if it fits:
-    /// none always does.
-    pub fn check_signal(&self, name: &str, value: Value) -> Option<Value> {
-        let e = self.signals.iter().find(|e| e.name == name)?;
+    /// Checks the value of a signal, and clamps its numbers. None is always
+    /// allowed.
+    pub fn check_signal(&self, name: &str, value: Value) -> Result<Value, CheckError> {
+        let e = self
+            .signals
+            .iter()
+            .find(|e| e.name == name)
+            .ok_or_else(|| CheckError::UnknownSignal(name.to_owned()))?;
         e.payload.check_result(&e.name, value)
     }
 
-    /// Whether a parameter picks from list `list` ([`Param::options`]).
+    /// Whether a parameter uses list `list` ([`Param::options`]).
     pub fn picks_from(&self, list: &str) -> bool {
         self.methods
             .iter()
@@ -511,8 +580,8 @@ impl Namespace {
             .any(|p| p.options.as_deref() == Some(list))
     }
 
-    /// The data of an item of list `list`, if it fits every parameter
-    /// picking from the list, clamped as a call would be.
+    /// Checks an item's data against every parameter that uses the list, and
+    /// clamps its numbers.
     pub fn check_item(&self, list: &str, data: Value) -> Option<Value> {
         let mut value = Some(data);
         for p in self
@@ -526,16 +595,14 @@ impl Namespace {
         value
     }
 
-    /// A reply to `method`, if it fits its result: none always does.
+    /// Checks a method's reply. None is always allowed.
     pub fn check_reply(&self, method: &str, value: Value) -> Option<Value> {
         let m = self.methods.iter().find(|m| m.name == method)?;
-        m.returns.check_result(&m.name, value)
+        m.returns.check_result(&m.name, value).ok()
     }
 
-    /// The arguments a call of `method` delivers: typed, finite and clamped.
-    /// Trailing optional arguments left out arrive as `Value::None`, and an
-    /// optional argument passed as `Value::None` stays one, so a checked
-    /// call checks again unchanged.
+    /// Checks the arguments of a call and clamps their numbers. Optional
+    /// arguments that were left out become `Value::None`.
     pub fn check_call(&self, method: &str, args: Vec<Value>) -> Result<Vec<Value>, CheckError> {
         let m = self
             .methods
@@ -561,5 +628,192 @@ impl Namespace {
             .collect::<Result<_, _>>()?;
         checked.resize(m.params.len(), Value::None);
         Ok(checked)
+    }
+}
+
+/// Returns an error saying `why`, unless `valid`.
+fn expect(valid: bool, why: impl FnOnce() -> String) -> Result<(), CommandError> {
+    match valid {
+        true => Ok(()),
+        false => Err(CommandError(why())),
+    }
+}
+
+/// Checks a view shown under `id`: a page, or a window or modal with a title.
+fn check_view(id: &str, title: Option<&str>, view: &Node) -> Result<(), CommandError> {
+    expect(is_view_id(id), || {
+        format!("the id {id:?} must be {VIEW_ID}")
+    })?;
+    if let Some(title) = title {
+        expect(is_label(title), || {
+            format!("the title {title:?} must be {LABEL}")
+        })?;
+    }
+    expect(view.fits(), || {
+        format!("the view of {id:?} is too large, or a part of it isn't valid")
+    })
+}
+
+impl Command {
+    /// Checks the command as the client does before it carries it out. The
+    /// client ignores one that fails, and writes the reason to the extension's
+    /// log.
+    ///
+    /// Use it in tests, on everything [`handle`](Extension::handle) returns. It
+    /// doesn't cover what is answered with an error anyway, such as a request
+    /// that no network grant allows.
+    pub fn check(&self, manifest: &Manifest) -> Result<(), CommandError> {
+        let name = &manifest.name;
+        let no_namespace = || CommandError(format!("{name} declares no namespace"));
+        let namespace = || manifest.namespace.as_ref().ok_or_else(no_namespace);
+        let wrong = |e: CheckError| CommandError(e.to_string());
+        let key = |key: &str| {
+            expect(is_store_key(key), || {
+                format!("the key {key:?} must be {KEY}")
+            })
+        };
+        let secret = |slot: &str| {
+            expect(manifest.has_secret(slot), || {
+                format!("the manifest's `secrets` has no {slot:?}")
+            })
+        };
+        match self {
+            Command::Osc(message) => {
+                let addr = &message.addr;
+                expect(manifest.writes(addr), || {
+                    format!("the manifest's `osc_write` doesn't cover {addr:?}")
+                })?;
+                expect(message.fits(), || {
+                    format!("the OSC message to {addr:?} has a pattern, a number that isn't finite, or over {OSC_MESSAGE_MAX} bytes")
+                })
+            }
+            Command::Field { name, value } => namespace()?
+                .check_published(name, value.clone())
+                .map(drop)
+                .map_err(wrong),
+            Command::Signal { name, value } => namespace()?
+                .check_signal(name, value.clone())
+                .map(drop)
+                .map_err(wrong),
+            Command::Page { page, view } => {
+                expect(manifest.has_page(page), || {
+                    format!("the manifest's `pages` has no {page:?}")
+                })?;
+                check_view(page, None, view)
+            }
+            Command::Window { id, title, view } | Command::Modal { id, title, view } => {
+                check_view(id, Some(title), view)
+            }
+            Command::Mark { view, mark, .. } => expect(mark.finite(), || {
+                format!("a mark on {view:?} has a number that isn't finite")
+            }),
+            Command::Store { key: at, value } => {
+                key(at)?;
+                expect(value.len() <= STORE_VALUE_MAX, || {
+                    format!("the value of {at:?} is over {STORE_VALUE_MAX} bytes")
+                })
+            }
+            Command::Load { key: at } | Command::Unstore { key: at } => key(at),
+            Command::StoreSecret { slot, value } => {
+                secret(slot)?;
+                expect(value.len() <= SECRET_MAX, || {
+                    format!("the secret {slot:?} is over {SECRET_MAX} bytes")
+                })
+            }
+            Command::LoadSecret { slot } | Command::UnstoreSecret { slot } => secret(slot),
+            Command::Options { list, items } => {
+                expect(namespace()?.picks_from(list), || {
+                    format!("no parameter has `options` {list:?}")
+                })?;
+                expect(items.len() <= OPTIONS_MAX, || {
+                    format!("the list {list:?} has more than {OPTIONS_MAX} items")
+                })?;
+                let (mut keys, mut labels) = (HashSet::new(), HashSet::new());
+                for Item { key, label } in items {
+                    let item = || format!("item {key:?} ({label:?}) is left out of list {list:?}");
+                    expect(is_store_key(key), || {
+                        format!("{}: its key must be {KEY}", item())
+                    })?;
+                    expect(is_option_label(label), || {
+                        format!(
+                            "{}: its label must be one line of at most {OPTION_LABEL_MAX} bytes",
+                            item()
+                        )
+                    })?;
+                    expect(keys.insert(key) && labels.insert(label), || {
+                        format!("{}: another has its key or label", item())
+                    })?;
+                }
+                Ok(())
+            }
+            Command::PickDevices { kind, .. } => expect(manifest.may_pick(kind), || {
+                format!("no grant of the manifest covers {kind:?}")
+            }),
+            Command::Notify {
+                title,
+                body,
+                buttons,
+                ..
+            } => {
+                expect(manifest.notifies, || {
+                    "the manifest doesn't set `notifies`".to_owned()
+                })?;
+                expect(is_label(title), || {
+                    format!("the notification's title {title:?} must be {LABEL}")
+                })?;
+                expect(body.len() <= NOTIFY_BODY_MAX, || {
+                    format!("the notification's body is over {NOTIFY_BODY_MAX} bytes")
+                })?;
+                expect(buttons.len() <= NOTIFY_BUTTONS_MAX, || {
+                    format!("the notification has more than {NOTIFY_BUTTONS_MAX} buttons")
+                })?;
+                expect(
+                    buttons
+                        .iter()
+                        .all(|b| is_label(&b.id) && is_label(&b.label)),
+                    || format!("the ids and labels of a notification's buttons must be {LABEL}"),
+                )
+            }
+            Command::Status(status) => {
+                expect(manifest.status, || {
+                    "the manifest doesn't set `status`".to_owned()
+                })?;
+                let Some(status) = status else {
+                    return Ok(());
+                };
+                expect(is_label(&status.label), || {
+                    format!("the status {:?} must be {LABEL}", status.label)
+                })?;
+                if let Some(icon) = &status.icon {
+                    expect(manifest.icons.iter().any(|i| i.name == *icon), || {
+                        format!("the manifest's `icons` has no {icon:?}")
+                    })?;
+                }
+                if let Some(page) = &status.page {
+                    expect(manifest.has_page(page), || {
+                        format!("the manifest's `pages` has no {page:?}")
+                    })?;
+                }
+                Ok(())
+            }
+            Command::Fire { method, args, .. } => {
+                expect(manifest.contacts, || {
+                    "the manifest doesn't set `contacts`".to_owned()
+                })?;
+                let namespace = namespace()?;
+                expect(
+                    !namespace
+                        .methods
+                        .iter()
+                        .any(|m| m.name == *method && !m.contacts),
+                    || format!("the method {method:?} doesn't set `contacts`"),
+                )?;
+                namespace
+                    .check_call(method, args.clone())
+                    .map(drop)
+                    .map_err(wrong)
+            }
+            _ => Ok(()),
+        }
     }
 }

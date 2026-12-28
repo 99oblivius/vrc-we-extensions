@@ -24,7 +24,7 @@ pub(crate) const LEG_POINTS: usize = 16;
 pub(crate) const RAMP_STEPS_MAX: usize = 256;
 
 pub(crate) const RAMP_TOO_LONG: &str =
-    "Ramps are edited on tracks of up to 256 keys; a longer track's still play.";
+    "You can edit ramps on tracks of up to 256 keys. Longer tracks still play them.";
 
 /// The labels of a step's move and turn, in order.
 pub(crate) const STEP_LABELS: [&str; 6] = ["Right", "Up", "Forward", "Pitch", "Yaw", "Roll"];
@@ -40,7 +40,7 @@ pub(crate) const STAND_IN: &str = "Until then, the pads, keys and plays move a s
 /// Shown when a stored value can't be read. Nothing is saved over it until the
 /// user starts a new library.
 pub(crate) const UNREADABLE: &str =
-    "This client couldn't read a stored camera library, so it shows and saves nothing over it.";
+    "Your saved camera library couldn't be read. It is left as it is, and nothing is saved.";
 pub(crate) const NEW_LIBRARY: &str = "Start a new library";
 
 /// The padding of a panel.
@@ -217,7 +217,7 @@ pub(crate) fn path_rows(steps: &[Step], key: usize, closed: bool) -> Vec<Node> {
 }
 
 pub(crate) fn track_full() -> String {
-    format!("A track holds at most {PATH_MAX} steps.")
+    format!("A track can have up to {PATH_MAX} steps.")
 }
 
 pub(crate) fn name_field(id: &str, label: &str, value: &str) -> Input {

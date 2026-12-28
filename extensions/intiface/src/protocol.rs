@@ -1,11 +1,9 @@
-//! The Buttplug protocol, spec v4, as text: what the module sends to a local
-//! Intiface server over the socket the client holds, and what it reads back.
-//! It is plain JSON, so the module needs no Buttplug client and adds no IO.
+//! The messages of the Buttplug protocol, version 4, as JSON.
 
 use serde_json::{json, Value};
 
-/// Where Intiface Central's server listens unless told otherwise. A person who
-/// moved it remaps the port in the extension's Settings.
+/// Where Intiface Central listens by default. The port can be changed in the
+/// extension's settings.
 pub const URL: &str = "ws://127.0.0.1:12345";
 const CLIENT: &str = "VRC WiredExpressions";
 
@@ -41,8 +39,7 @@ pub fn ping(id: u64) -> String {
     one("Ping", json!({ "Id": id }))
 }
 
-/// Holds output `feature` of `device` at `value`, until something says otherwise:
-/// the spec gives a vibration no duration.
+/// Sets an output to `value`. It stays there until it is set again.
 pub fn vibrate(id: u64, device: u32, feature: u32, value: i64) -> String {
     one(
         "OutputCmd",
@@ -55,7 +52,7 @@ pub fn vibrate(id: u64, device: u32, feature: u32, value: i64) -> String {
     )
 }
 
-/// Stops every output of every device.
+/// Stops every device.
 pub fn stop_all(id: u64) -> String {
     one(
         "StopCmd",
@@ -63,7 +60,7 @@ pub fn stop_all(id: u64) -> String {
     )
 }
 
-/// One output it can drive, with the range the device reports.
+/// An output that can vibrate, and the range of its values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
     pub feature: u32,
@@ -71,8 +68,8 @@ pub struct Output {
 }
 
 impl Output {
-    /// `level` (0 to 1) in the device's steps. Anything above nothing is at
-    /// least one step, so a low level is never silently off.
+    /// Converts `level` (0 to 1) to the device's steps. Anything above 0 is at
+    /// least one step.
     pub fn value(&self, level: f64) -> i64 {
         if level <= 0.0 {
             return 0;
@@ -81,29 +78,29 @@ impl Output {
     }
 }
 
-/// A device the server has connected, with the outputs this module can drive.
+/// A connected device, and its outputs that can vibrate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
-    /// Stable only while the device stays in the list: a server may reuse it.
+    /// Can belong to another device once this one has disconnected.
     pub index: u32,
     pub name: String,
     pub outputs: Vec<Output>,
 }
 
-/// What a server said.
+/// A message from the server.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     ServerInfo {
         max_ping_ms: u32,
     },
-    /// The whole list, sent on connect and on every change.
+    /// Every device. Sent at the start and on each change.
     Devices(Vec<Device>),
     ScanningFinished,
     Error(String),
     Other,
 }
 
-/// Reads one frame: an array of messages, each keyed by its name.
+/// Reads a frame, which is a list of messages.
 pub fn parse(text: &str) -> Result<Vec<Message>, String> {
     let frame: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let messages = frame.as_array().ok_or("a frame is an array")?;
@@ -138,8 +135,7 @@ fn message(m: &Value) -> Message {
     Message::Other
 }
 
-/// The devices of a `DeviceList`, by index, without those it has nothing to
-/// drive on. Indexes arrive as keys, which sort as text.
+/// The devices in a `DeviceList` that can vibrate, sorted by index.
 fn devices(list: &Value) -> Vec<Device> {
     let mut out: Vec<Device> = list
         .get("Devices")

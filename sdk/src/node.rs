@@ -19,6 +19,41 @@ pub enum Tone {
     Idle,
 }
 
+/// Generates chainable setters.
+macro_rules! setters {
+    ($($(#[$doc:meta])* $kind:ident $name:ident $(: $ty:ty)?;)*) => {
+        $(setters!(@$kind $(#[$doc])* $name $(: $ty)?);)*
+    };
+    (@text $(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        pub fn $name(mut self, value: impl Into<String>) -> Self {
+            self.$name = value.into();
+            self
+        }
+    };
+    (@named $(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        pub fn $name(mut self, value: impl Into<String>) -> Self {
+            self.$name = Some(value.into());
+            self
+        }
+    };
+    (@some $(#[$doc:meta])* $name:ident : $ty:ty) => {
+        $(#[$doc])*
+        pub fn $name(mut self, value: $ty) -> Self {
+            self.$name = Some(value);
+            self
+        }
+    };
+    (@put $(#[$doc:meta])* $name:ident : $ty:ty) => {
+        $(#[$doc])*
+        pub fn $name(mut self, value: $ty) -> Self {
+            self.$name = value;
+            self
+        }
+    };
+}
+
 /// A one-line status: an icon, a dot in its tone, and a label. [`Node::Status`]
 /// shows it in a view, [`Command::Status`] in the client's status bar.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,6 +69,22 @@ pub struct Status {
     /// page if `None`. Unused in a view.
     #[serde(default)]
     pub page: Option<String>,
+}
+
+impl Status {
+    pub fn new(tone: Tone, label: impl Into<String>) -> Self {
+        Self {
+            tone,
+            label: label.into(),
+            icon: None,
+            page: None,
+        }
+    }
+
+    setters! {
+        named icon;
+        named page;
+    }
 }
 
 /// A view: a tree of widgets that the client renders, themes and makes
@@ -69,41 +120,6 @@ pub enum Node {
 /// Whether a field has its default value and can be left out when serialized.
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
-}
-
-/// Generates chainable setters.
-macro_rules! setters {
-    ($($(#[$doc:meta])* $kind:ident $name:ident $(: $ty:ty)?;)*) => {
-        $(setters!(@$kind $(#[$doc])* $name $(: $ty)?);)*
-    };
-    (@text $(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        pub fn $name(mut self, value: impl Into<String>) -> Self {
-            self.$name = value.into();
-            self
-        }
-    };
-    (@named $(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        pub fn $name(mut self, value: impl Into<String>) -> Self {
-            self.$name = Some(value.into());
-            self
-        }
-    };
-    (@some $(#[$doc:meta])* $name:ident : $ty:ty) => {
-        $(#[$doc])*
-        pub fn $name(mut self, value: $ty) -> Self {
-            self.$name = Some(value);
-            self
-        }
-    };
-    (@put $(#[$doc:meta])* $name:ident : $ty:ty) => {
-        $(#[$doc])*
-        pub fn $name(mut self, value: $ty) -> Self {
-            self.$name = value;
-            self
-        }
-    };
 }
 
 /// Implements `From` for each part, into the variant of the same name.
@@ -478,7 +494,7 @@ pub enum Act {
     /// The client releases it on any mouse release, when its view closes or no
     /// longer has it, and when the window loses focus. In a modal or a window
     /// the key also holds it, unless a text field there has focus. Several
-    /// buttons can be held at once, and while any is held the mouse wheel sends
+    /// buttons can be held at the same time, and while any is held the mouse wheel sends
     /// [`UiEvent::Wheel`] instead of scrolling or zooming. A disabled button
     /// can't be held, but releasing its key still releases it.
     Hold(Option<Key>),
